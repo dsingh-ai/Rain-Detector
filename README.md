@@ -58,6 +58,8 @@ Needs Node.js 20+ and a C++17 compiler (g++/clang). The server compiles the engi
 | `POST /api/engine/command` | Mode change or live-weather baseline |
 | `GET /api/engine/stream` | Server-Sent Events: status, one hour of history, then every reading |
 | `GET /api/health` | Engine state, mode, sensor connection, time of the last reading |
+| `POST /api/tts` | `{"text": "..."}` → MP3 of the alert in the Fish Audio voice (cached; 20 requests/min limit) |
+| `GET /api/tts/status` | Whether the Fish Audio voice is configured |
 
 ## Project layout
 
@@ -70,5 +72,14 @@ tools/      send-sensor-reading.mjs test sender
 tests/      Engine test driver (test_engine.cpp)
 ```
 
-Optional: copy `.env.example` to `.env` and set `VITE_GOOGLE_MAPS_API_KEY` for street-level place names.
-Without it, public geocoding is used.
+## Configuration (`.env`)
+
+Copy `.env.example` to `.env`. The file is git-ignored; never commit real keys.
+
+| Variable | Purpose |
+|---|---|
+| `FISH_AUDIO_API_KEY` | Fish Audio key for the spoken alerts. Used only by the server (`POST /api/tts`), never sent to the browser. Without it, the browser's built-in voice is used |
+| `FISH_AUDIO_VOICE_ID` | Fish Audio voice model to speak with |
+| `FISH_AUDIO_MODEL` | Optional model header; defaults to `s2.1-pro-free` |
+| `RAIN_SENSOR_TOKEN` | Optional shared secret the sensor must send as `X-Sensor-Token` |
+| `VITE_GOOGLE_MAPS_API_KEY` | Optional, for street-level place names (otherwise public geocoding) |

@@ -114,21 +114,34 @@ export function useWeatherVoiceAlerts({
   const lastSpokenAtRef = useRef(0);
   const voicesRef = useRef<SpeechSynthesisVoice[]>([]);
   const spokenLevelRef = useRef<RainIntensity>(classifyRainIntensity(rainIntensity));
+  const fishEnabledRef = useRef(false);
+  const audioRef = useRef<HTMLAudioElement | null>(null);
+  const [voiceProvider, setVoiceProvider] = useState<"fish-audio" | "browser">("browser");
 
-  const speakAlert = useCallback((text: string, key: string) => {
-    if (!isSupported || mutedRef.current) return false;
+  // Use the Fish Audio voice when the server reports a configured key.
+  useEffect(() => {
+    let cancelled = false;
+    fetch("/api/tts/status")
+      .then((response) => (response.ok ? response.json() : null))
+      .then((status: { enabled?: boolean } | null) => {
+        if (cancelled || !status?.enabled) return;
+        fishEnabledRef.current = true;
+        setVoiceProvider("fish-audio");
+      })
+      .catch(() => {
+        // No server voice; the browser voice is used.
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
-    if (!armedRef.current) {
-      pendingAlertRef.current = { key, text };
-      setVoiceState("waiting");
-      return false;
-    }
+  const finishSpeaking = useCallback(() => {
+    setIsSpeaking(false);
+    setVoiceState(mutedRef.current ? "muted" : "ready");
+  }, []);
 
-    const now = Date.now();
-    const previousAlert = lastAlertRef.current;
-    if (previousAlert?.key === key && now - previousAlert.timestamp < ALERT_COOLDOWN_MS) return false;
-    if (now - lastSpokenAtRef.current < MINIMUM_GAP_MS) return false;
-
+  const speakWithBrowser = useCallback((text: string) => {
     const synthesis = window.speechSynthesis;
     const utterance = new SpeechSynthesisUtterance(text);
     const voice = chooseMasculineVoice(voicesRef.current.length ? voicesRef.current : synthesis.getVoices());
@@ -145,23 +158,69 @@ export function useWeatherVoiceAlerts({
       setIsSpeaking(true);
       setVoiceState("speaking");
     };
-    utterance.onend = () => {
-      setIsSpeaking(false);
-      setVoiceState(mutedRef.current ? "muted" : "ready");
-    };
-    utterance.onerror = () => {
-      setIsSpeaking(false);
-      setVoiceState(mutedRef.current ? "muted" : "ready");
-    };
-
+    utterance.onend = finishSpeaking;
+    utterance.onerror = finishSpeaking;
     synthesis.cancel();
     synthesis.speak(utterance);
+  }, [finishSpeaking]);
+
+  // Asks the server for Fish Audio speech (the API key never reaches the browser) and plays it.
+  const speakWithFishAudio = useCallback(async (text: string) => {
+    const response = await fetch("/api/tts", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ text }) });
+    if (!response.ok) throw new Error(`Voice service returned ${response.status}`);
+    const url = URL.createObjectURL(await response.blob());
+    audioRef.current?.pause();
+    window.speechSynthesis?.cancel();
+    const audio = new Audio(url);
+    audioRef.current = audio;
+    audio.volume = 0.95;
+    audio.onplay = () => {
+      setIsSpeaking(true);
+      setVoiceState("speaking");
+    };
+    audio.onended = () => {
+      URL.revokeObjectURL(url);
+      finishSpeaking();
+    };
+    audio.onerror = () => {
+      URL.revokeObjectURL(url);
+      finishSpeaking();
+    };
+    if (mutedRef.current) return;
+    await audio.play();
+  }, [finishSpeaking]);
+
+  const speakAlert = useCallback((text: string, key: string) => {
+    if (!isSupported || mutedRef.current) return false;
+
+    if (!armedRef.current) {
+      pendingAlertRef.current = { key, text };
+      setVoiceState("waiting");
+      return false;
+    }
+
+    const now = Date.now();
+    const previousAlert = lastAlertRef.current;
+    if (previousAlert?.key === key && now - previousAlert.timestamp < ALERT_COOLDOWN_MS) return false;
+    if (now - lastSpokenAtRef.current < MINIMUM_GAP_MS) return false;
+
     lastAlertRef.current = { key, timestamp: now };
     lastSpokenAtRef.current = now;
     setLastSpokenAlert(text);
     setVoiceState("speaking");
+    // Fish Audio voice when the server has a key; the browser's own voice otherwise or if it fails.
+    if (fishEnabledRef.current) void speakWithFishAudio(text).catch(() => speakWithBrowser(text));
+    else speakWithBrowser(text);
     return true;
-  }, [isSupported]);
+  }, [isSupported, speakWithBrowser, speakWithFishAudio]);
+
+  // Plays a short sample on request (Settings), ignoring the alert cooldowns.
+  const testVoice = useCallback(() => {
+    const text = "RainDetector voice alerts are working.";
+    setLastSpokenAlert(text);
+    if (fishEnabledRef.current) void speakWithFishAudio(text).catch(() => speakWithBrowser(text));
+    else if (isSupported) speakWithBrowser(text);
+  }, [isSupported, speakWithBrowser, speakWithFishAudio]);
 
   const activateVoice = useCallback(() => {
     if (!isSupported || armedRef.current) return;
@@ -206,7 +265,10 @@ export function useWeatherVoiceAlerts({
 
   useEffect(() => {
     if (!isSupported) return;
-    return () => window.speechSynthesis.cancel();
+    return () => {
+      window.speechSynthesis.cancel();
+      audioRef.current?.pause();
+    };
   }, [isSupported]);
 
   useEffect(() => {
@@ -254,6 +316,7 @@ export function useWeatherVoiceAlerts({
     mutedRef.current = true;
     pendingAlertRef.current = null;
     window.speechSynthesis.cancel();
+    audioRef.current?.pause();
     setIsSpeaking(false);
     setIsMuted(true);
     setVoiceState("muted");
@@ -266,6 +329,8 @@ export function useWeatherVoiceAlerts({
     isSpeaking,
     lastSpokenAlert,
     voiceState,
+    voiceProvider,
+    testVoice,
     toggleMuted,
   };
 }
