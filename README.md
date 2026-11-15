@@ -1,44 +1,74 @@
-# RainDetector — Antigravity Transfer Package
+# RainDetector
 
-This folder is a **clean, portable copy** of the RainDetector dashboard. It includes the React, TypeScript, Tailwind, D3 globe, live-weather, browser-geolocation, Web Speech API alerting, optional C++17 rain engine source, and the dashboard’s weather imagery under `client/public/assets`. Manus-specific runtime plugins, debug collection, workspace metadata, build output, installed dependencies, and secrets have been removed.
+A real-time rain monitoring and advisory system. A C++17 engine turns rain readings into a level
+(no rain, light, moderate, heavy), a trend and four household advisories (umbrella, windows, laundry,
+driving). A React dashboard shows it live, with a one-hour chart, an event log, a weather globe, an
+hourly forecast and spoken alerts.
 
-## Import into Antigravity
+Built as the Data Structure (E0054A / E0054B) mini project, School of Engineering, Ajeenkya D Y Patil
+University, Pune. Team: Daksh Singh, Khushboo Nandanwar, Nahushraj Amol Tayde, Mayank Jeetendra Saini.
+Guide: Prof. Dinesh Bhadane.
 
-Upload or connect this folder as the project root, then use the following commands in Antigravity’s terminal:
+## Where readings come from
 
-```bash
-pnpm install
-pnpm dev
-```
+Each reading (every 3 seconds) comes from the first available source:
 
-Use `pnpm check` for TypeScript validation and `pnpm build` for the production build. The production command is `pnpm start` after a successful build.
+1. **Hardware rain sensor**: an ESP32 with a resistive rain module posts to `POST /api/sensor`
+   (see [hardware/README.md](hardware/README.md)).
+2. **Live weather**: the current rain rate for the selected place from [Open-Meteo](https://open-meteo.com).
+3. **Storm test**: a synthetic storm, started from the dashboard, for demonstrating the advisories.
 
-| Capability | Included behavior | Antigravity action |
+## Data structures (syllabus mapping)
+
+| Structure | Where | Why |
 |---|---|---|
-| Live weather | Open-Meteo requests run directly in the browser. | No key required. |
-| Visitor location | Browser `watchPosition` keeps the dashboard aligned with the visitor’s location. | Serve over HTTPS and allow browser location permission. |
-| Reverse geocoding | BigDataCloud and OpenStreetMap supply public fallbacks. | No configuration required for the fallback path. |
-| Precise Google locality labels | Google Maps can add building, society, neighborhood, street, and postcode detail. | Copy `.env.example` to `.env`, provide `VITE_GOOGLE_MAPS_API_KEY`, and restrict that key to your Antigravity domain(s). |
-| Spoken alerts | Browser-native Web Speech API delivers the optional voice alerts. | No key required; browsers may wait for the first visitor interaction before speaking. |
-| Native rain engine | `native/rain_engine.cpp` provides the portable C++17 simulation layer. | Run `pnpm native:demo` where a C++17 compiler is available. |
+| Bounded FIFO queue | Engine reading history (1200 readings = 1 hour), server history and event log | Readings arrive in time order; the oldest leaves first; memory stays fixed |
+| FIFO queue (`std::deque`) | Engine command queue (sensor readings, baselines, mode changes) | Commands must be applied in the order they were sent |
+| Array | Sorted rain-level table (linear search) and the 4-record advisory table | Small, fixed, visited in index order every tick |
 
-> **Important:** No private keys or Manus service credentials are included in this folder. The app continues to work without the optional Google Maps key, but its precision falls back to the public geocoding providers.
+## Run it
 
-## Transfer checklist
+Needs Node.js 20+ and a C++17 compiler (g++/clang). The server compiles the engine on first start.
 
-| Step | Command or setting |
+- **Windows, easiest:** double-click `Start RainDetector.bat`.
+- **VS Code:** open this folder and press `Ctrl+Shift+B` (task "Start RainDetector").
+- **Terminal:**
+
+  ```bash
+  pnpm install
+  pnpm dev            # http://localhost:3000
+  ```
+
+  Production: `pnpm build` then `pnpm start`.
+
+## Useful commands
+
+| Command | What it does |
 |---|---|
-| Install packages | `pnpm install` |
-| Configure optional Google Maps precision | Create `.env` from `.env.example` and set `VITE_GOOGLE_MAPS_API_KEY` |
-| Run locally | `pnpm dev` |
-| Validate | `pnpm check && pnpm build` |
-| Run native demo, optional | `pnpm native:demo` |
+| `pnpm test:engine` | Builds and runs the 13 engine tests |
+| `pnpm sensor:send 55 --repeat 20` | Sends test sensor readings to a running server |
+| `pnpm check` | TypeScript type-check |
+| `pnpm native:demo` | Runs the engine alone for 10 readings in storm-test mode |
+
+## Server endpoints
+
+| Endpoint | Purpose |
+|---|---|
+| `POST /api/sensor` | One sensor reading: `{"value": 0-100}` or `{"wetness": 0-1023}` (optional `X-Sensor-Token` when `RAIN_SENSOR_TOKEN` is set) |
+| `POST /api/engine/command` | Mode change or live-weather baseline |
+| `GET /api/engine/stream` | Server-Sent Events: status, one hour of history, then every reading |
+| `GET /api/health` | Engine state, mode, sensor connection, time of the last reading |
 
 ## Project layout
 
 ```text
-client/      React dashboard, D3 globe, weather UI, styles, hooks, and browser integrations
-native/      Portable C++17 rain-engine source and CMake definition
-server/      Minimal Express server for the production build
-shared/      Shared TypeScript constants
+client/     React dashboard (Home page, D3 globe, voice alerts, weather helpers)
+native/     C++17 rain engine (rain_engine.cpp) and CMake file
+server/     Express server and the engine bridge (rainEngine.ts)
+hardware/   ESP32 rain-sensor sketch and wiring guide
+tools/      send-sensor-reading.mjs test sender
+tests/      Engine test driver (test_engine.cpp)
 ```
+
+Optional: copy `.env.example` to `.env` and set `VITE_GOOGLE_MAPS_API_KEY` for street-level place names.
+Without it, public geocoding is used.

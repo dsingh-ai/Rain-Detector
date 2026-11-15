@@ -437,3 +437,35 @@ body { color-scheme: dark; }
 @media (max-width: 1100px) {
   .hero-grid, .data-grid, .location-grid, .lower-grid { grid-template-columns: 1fr; }
 }
+
+/* Smoothness pass: the rain and panels are tuned so the GPU composites them instead of repainting every frame. */
+.live-pulse.reconnecting { background: #9aa5a1; box-shadow: 0 0 0 4px rgba(154,165,161,.12); animation: voice-pulse 1.2s ease-in-out infinite; }
+.rain-background { mix-blend-mode: normal; contain: strict; }
+.rain-drop-field { contain: strict; }
+.rain-drop { will-change: transform; backface-visibility: hidden; }
+@media (prefers-reduced-motion: no-preference) {
+  /* A baked-in glow instead of a live CSS filter on each of the 228 falling drops. */
+  .rain-drop { filter: none; box-shadow: 0 0 2px rgba(250,250,250,.48); }
+}
+/* Re-blurring the moving rain behind these panels on every frame was a major source of jank. */
+.globe-panel, .chart-panel { backdrop-filter: none; -webkit-backdrop-filter: none; }
+
+/* Prototype controls: settings, notifications, health warnings and the hourly table. */
+button.avatar { border: 0; padding: 0; cursor: pointer; }
+.notification-button { position: relative; }
+.notification-badge { position: absolute; top: 2px; right: 2px; min-width: 15px; height: 15px; padding: 0 4px; border-radius: 99px; background: #ff5c5c; color: #fff; font-size: 9px; font-weight: 700; line-height: 15px; text-align: center; }
+.health-dot.is-warning { background: var(--saffron); box-shadow: 0 0 0 4px rgba(213,160,58,.12); }
+.live-pulse.offline, .live-pulse.connecting { background: #9aa5a1; box-shadow: 0 0 0 4px rgba(154,165,161,.12); }
+.settings-backdrop { position: fixed; inset: 0; z-index: 40; display: grid; place-items: center; padding: 16px; background: rgba(0,0,0,.6); }
+.settings-dialog { width: min(440px, 100%); max-height: calc(100vh - 32px); overflow: auto; padding: 22px; border: 1px solid rgba(250,250,250,.14); border-radius: 10px; background: #0d0f10; color: #e9eeea; box-shadow: 0 30px 80px rgba(0,0,0,.5); }
+.settings-field { display: grid; gap: 7px; padding: 13px 0; border-top: 1px solid rgba(236,239,235,.08); font-size: 12px; }
+.settings-field > span { color: #8e9b96; font-size: 10px; letter-spacing: .08em; text-transform: uppercase; }
+.settings-field input { height: 36px; padding: 0 11px; border: 1px solid rgba(236,239,235,.16); border-radius: 6px; background: rgba(236,239,235,.05); color: #e9eeea; font: 13px var(--body); outline: 0; }
+.settings-field input:focus { border-color: rgba(182,224,213,.55); }
+.settings-field small { color: #aebdb7; line-height: 1.6; }
+.settings-field code { padding: 1px 4px; border-radius: 3px; background: rgba(236,239,235,.08); font-size: 11px; }
+.forecast-table-panel { margin-top: 16px; }
+.forecast-table { width: 100%; border-collapse: collapse; font-size: 12px; }
+.forecast-table th { padding: 8px 6px; color: #8e9b96; font-size: 10px; font-weight: 600; letter-spacing: .08em; text-align: left; text-transform: uppercase; border-bottom: 1px solid rgba(236,239,235,.1); }
+.forecast-table td { padding: 9px 6px; color: #d8e0db; border-bottom: 1px solid rgba(236,239,235,.06); }
+#section-overview, #section-live, #section-automation, #section-history { scroll-margin-top: 90px; }

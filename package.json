@@ -6,12 +6,14 @@
   "scripts": {
     "dev": "vite --host",
     "build": "vite build && esbuild server/index.ts --platform=node --packages=external --bundle --format=esm --outdir=dist",
-    "start": "NODE_ENV=production node dist/index.js",
+    "start": "node dist/index.js",
     "preview": "vite preview --host",
     "check": "tsc --noEmit",
-    "native:build": "c++ -std=c++17 -O2 native/rain_engine.cpp -o native/rain_engine",
+    "native:build": "c++ -std=c++17 -O2 -pthread native/rain_engine.cpp -o native/rain_engine",
     "native:demo": "pnpm --silent native:build && ./native/rain_engine --mode SIMULATION --ticks 10 --interval-ms 300",
-    "format": "prettier --write ."
+    "format": "prettier --write .",
+    "sensor:send": "node tools/send-sensor-reading.mjs",
+    "test:engine": "c++ -std=c++17 -O2 -pthread -I native tests/test_engine.cpp -o tests/test_engine && ./tests/test_engine"
   },
   "dependencies": {
     "@hookform/resolvers": "^5.2.2",

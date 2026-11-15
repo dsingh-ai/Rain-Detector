@@ -1,11 +1,24 @@
 import tailwindcss from "@tailwindcss/vite";
 import react from "@vitejs/plugin-react";
 import path from "node:path";
-import { defineConfig } from "vite";
+import { defineConfig, type Plugin } from "vite";
+import { createRainEngineBridge } from "./server/rainEngine";
+
+// Runs the C++ rain engine alongside `pnpm dev`, the same way server/index.ts does in production.
+function rainEnginePlugin(): Plugin {
+  return {
+    name: "raindetector-cpp-engine",
+    configureServer(server) {
+      const bridge = createRainEngineBridge(import.meta.dirname);
+      server.middlewares.use(bridge.middleware);
+      server.httpServer?.once("close", bridge.stop);
+    },
+  };
+}
 
 // Antigravity-ready configuration: React, Tailwind, and the local source tree only.
 export default defineConfig({
-  plugins: [react(), tailwindcss()],
+  plugins: [react(), tailwindcss(), rainEnginePlugin()],
   resolve: {
     alias: {
       "@": path.resolve(import.meta.dirname, "client", "src"),

@@ -33,11 +33,26 @@ function readMutedPreference() {
   }
 }
 
+const LEVELS: RainIntensity[] = ["NO_RAIN", "LIGHT", "MODERATE", "HEAVY"];
+const LEVEL_FLOORS = [0, 15, 40, 65];
+// A level is only left once the value is this far past its boundary, so jitter near 15/40/65
+// does not make the voice announce "rain starting" and "rain clearing" back and forth.
+const HYSTERESIS = 5;
+
 function classifyRainIntensity(value: number): RainIntensity {
   if (value < 15) return "NO_RAIN";
   if (value < 40) return "LIGHT";
   if (value < 65) return "MODERATE";
   return "HEAVY";
+}
+
+function classifyWithHysteresis(value: number, previous: RainIntensity): RainIntensity {
+  const raw = classifyRainIntensity(value);
+  const previousIndex = LEVELS.indexOf(previous);
+  const rawIndex = LEVELS.indexOf(raw);
+  // Going down requires dropping clearly below the floor of the current level.
+  if (rawIndex < previousIndex && value >= LEVEL_FLOORS[previousIndex] - HYSTERESIS) return previous;
+  return raw;
 }
 
 function intensityLabel(level: RainIntensity) {
@@ -98,6 +113,7 @@ export function useWeatherVoiceAlerts({
   const lastAlertRef = useRef<{ key: string; timestamp: number } | null>(null);
   const lastSpokenAtRef = useRef(0);
   const voicesRef = useRef<SpeechSynthesisVoice[]>([]);
+  const spokenLevelRef = useRef<RainIntensity>(classifyRainIntensity(rainIntensity));
 
   const speakAlert = useCallback((text: string, key: string) => {
     if (!isSupported || mutedRef.current) return false;
@@ -201,8 +217,9 @@ export function useWeatherVoiceAlerts({
     previousSnapshotRef.current = currentSnapshot;
     if (!previousSnapshot) return;
 
-    const currentIntensity = classifyRainIntensity(rainIntensity);
-    const previousIntensity = classifyRainIntensity(previousSnapshot.rainIntensity);
+    const previousIntensity = spokenLevelRef.current;
+    const currentIntensity = classifyWithHysteresis(rainIntensity, previousIntensity);
+    spokenLevelRef.current = currentIntensity;
     const locationChanged = previousSnapshot.locationKey !== locationKey;
     const rainStarted = previousIntensity === "NO_RAIN" && currentIntensity !== "NO_RAIN";
     const rainCleared = previousIntensity !== "NO_RAIN" && currentIntensity === "NO_RAIN";

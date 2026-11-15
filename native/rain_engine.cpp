@@ -1,17 +1,30 @@
-// RainDetector native engine — C++17 compatibility layer.
-// The Weather Office Editorial interface remains in React/TypeScript; this
-// process owns sensor simulation, smoothing, trend analysis, and advisories.
-// It emits newline-delimited JSON with the same high-level message types used
-// by the original Node/WebSocket backend so a WebSocket adapter can be added
-// without changing the dashboard UI.
+// RainDetector native engine (C++17).
+// The interface is React/TypeScript; this process owns the rain data: the reading
+// queues, smoothing, level classification, trend analysis and advisories.
+// It emits one JSON line per reading. server/rainEngine.ts runs it with --listen
+// and streams its output to the dashboard.
+//
+// Each reading comes from the first available source:
+//   1. a hardware rain sensor (READING commands, while they keep arriving)
+//   2. live weather (REAL_SYNC: follows the observed rain rate, no added noise)
+//   3. storm test (SIMULATION: synthetic storms with simulated sensor noise)
+//
+// With --listen the engine reads one command per line on stdin:
+//   MODE SIMULATION | MODE REAL_SYNC   switch between live weather and the storm test
+//   BASELINE <0-100>                   live-weather intensity to follow in REAL_SYNC
+//   READING <0-100>                    one reading from a hardware rain sensor
+// and exits when stdin closes (i.e. when the parent server stops).
 
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
 #include <ctime>
+#include <deque>
 #include <iomanip>
 #include <iostream>
+#include <mutex>
 #include <optional>
 #include <random>
 #include <sstream>
@@ -28,6 +41,8 @@ constexpr std::size_t kDebounceWindow = 5;
 constexpr double kMomentumDecay = 0.85;
 constexpr double kBaseDriftScale = 1.2;
 constexpr double kNoiseScale = 1.5;
+constexpr double kLiveFollowRate = 0.2;   // share of the gap to the live value closed per tick
+constexpr int kSensorStaleTicks = 10;      // sensor counts as connected for 10 ticks (30 s) after a reading
 constexpr double kPi = 3.14159265358979323846;
 
 struct Level {
@@ -137,7 +152,7 @@ class RainEngine {
       : mode_(std::move(mode)), realBaseline_(clamp(baseline, 0.0, 100.0)),
         random_(std::random_device{}()), unit_(0.0, 1.0) {
     advisories_ = {
-        {"umbrella", "Carry Umbrella", "umbrella", 1, "REQUIRED", "NOT NEEDED",
+        {"umbrella", "Carry Umbrella", "umbrella", 1, "RECOMMENDED", "NOT NEEDED",
          "Carry an umbrella if heading outdoors", "No umbrella needed — clear skies",
          "Light rain detected. Please carry an umbrella if heading outside."},
         {"windows", "Close All Windows", "windows", 2, "ACTION REQUIRED", "SAFE TO OPEN",
@@ -152,18 +167,50 @@ class RainEngine {
     };
   }
 
+  void setMode(const std::string& mode) {
+    const std::string next = mode == "SIMULATION" ? "SIMULATION" : "REAL_SYNC";
+    if (next == mode_) return;
+    mode_ = next;
+    // Switching to simulation kicks off a storm straight away so the change is visible;
+    // switching back lets any running storm wind down toward the live baseline.
+    if (mode_ == "SIMULATION" && !stormActive_) startStorm();
+    if (mode_ == "REAL_SYNC" && stormActive_) endStorm();
+  }
+
+  void setBaseline(double baseline) { realBaseline_ = clamp(baseline, 0.0, 100.0); }
+
+  // A reading from a physical rain sensor (0–100). While readings keep arriving they drive the
+  // engine directly; if the sensor goes quiet for kSensorStaleTicks the engine falls back to its mode.
+  void setSensorReading(double value) {
+    sensorValue_ = clamp(value, 0.0, 100.0);
+    sensorAge_ = 0;
+  }
+
+  bool sensorActive() const { return sensorAge_ < kSensorStaleTicks; }
+
   Reading tick() {
-    if (mode_ == "SIMULATION") {
+    std::string source = mode_;
+    double raw = 0.0;
+    if (sensorActive()) {
+      // Hardware sensor: its value is the raw reading; the queue window below does the smoothing.
+      raw = sensorValue_;
+      trueIntensity_ = sensorValue_;
+      momentum_ = 0.0;
+      ++sensorAge_;
+      source = "SENSOR";
+    } else if (mode_ == "SIMULATION") {
+      // Storm test: synthetic storms with simulated sensor noise.
       advanceSimulation();
+      momentum_ = clamp(momentum_ * kMomentumDecay, -8.0, 8.0);
+      trueIntensity_ = clamp(trueIntensity_ + momentum_, 0.0, 100.0);
+      raw = clamp(trueIntensity_ + gaussianNoise(), 0.0, 100.0);
     } else {
-      const double gap = realBaseline_ - trueIntensity_;
-      momentum_ += gap * 0.12 + (unit_(random_) - 0.5) * 0.8;
+      // Live weather: move a fixed share of the way to the observed value each tick. No random
+      // noise is added and nothing overshoots, so the reading always reflects the real data.
+      momentum_ = 0.0;
+      trueIntensity_ = clamp(trueIntensity_ + (realBaseline_ - trueIntensity_) * kLiveFollowRate, 0.0, 100.0);
+      raw = trueIntensity_;
     }
-
-    momentum_ = clamp(momentum_ * kMomentumDecay, -8.0, 8.0);
-    trueIntensity_ = clamp(trueIntensity_ + momentum_, 0.0, 100.0);
-
-    const double raw = clamp(trueIntensity_ + gaussianNoise(), 0.0, 100.0);
     rawHistory_.push_back(raw);
     if (rawHistory_.size() > kHistoryMax) rawHistory_.erase(rawHistory_.begin());
 
@@ -176,7 +223,7 @@ class RainEngine {
     smoothedHistory_.push_back(smoothed);
     if (smoothedHistory_.size() > kHistoryMax) smoothedHistory_.erase(smoothedHistory_.begin());
 
-    Reading reading{isoNow(), raw, smoothed, &classify(smoothed), stormActive_, mode_, realBaseline_};
+    Reading reading{isoNow(), raw, smoothed, &classify(smoothed), stormActive_, source, realBaseline_};
     lastReading_ = reading;
     return reading;
   }
@@ -253,7 +300,8 @@ class RainEngine {
            std::to_string(smoothedHistory_.size()) + ",\"currentLevel\":\"" +
            (lastReading_ ? lastReading_->level->label : "No Rain") + "\",\"currentSmoothed\":" +
            number(lastReading_ ? lastReading_->smoothed : 0.0) +
-           ",\"syncMode\":\"" + mode_ + "\",\"realBaseline\":" + number(realBaseline_, 1) + "}";
+           ",\"syncMode\":\"" + mode_ + "\",\"sensorConnected\":" + (sensorActive() ? "true" : "false") +
+           ",\"realBaseline\":" + number(realBaseline_, 1) + "}";
   }
 
   std::string eventsJson(const std::vector<Event>& events) const {
@@ -338,6 +386,8 @@ class RainEngine {
   int stormPhase_{0};
   int stormHoldTicks_{};
   int clearTicks_{};
+  double sensorValue_{};
+  int sensorAge_{kSensorStaleTicks};
   std::mt19937 random_;
   std::uniform_real_distribution<double> unit_;
   std::vector<double> rawHistory_;
@@ -362,6 +412,47 @@ double parseDouble(const char* value, double fallback) {
   }
 }
 
+// Commands arriving on stdin, filled by a reader thread and drained by the tick loop.
+struct CommandQueue {
+  std::mutex mutex;
+  std::condition_variable ready;
+  std::deque<std::string> lines;
+  bool closed{false};
+};
+
+void readCommands(CommandQueue& queue) {
+  std::string line;
+  while (std::getline(std::cin, line)) {
+    {
+      std::lock_guard<std::mutex> lock(queue.mutex);
+      queue.lines.push_back(line);
+    }
+    queue.ready.notify_one();
+  }
+  {
+    std::lock_guard<std::mutex> lock(queue.mutex);
+    queue.closed = true;
+  }
+  queue.ready.notify_one();
+}
+
+void applyCommand(RainEngine& engine, const std::string& line) {
+  std::istringstream stream(line);
+  std::string command;
+  stream >> command;
+  if (command == "MODE") {
+    std::string mode;
+    stream >> mode;
+    engine.setMode(mode);
+  } else if (command == "BASELINE") {
+    double baseline = 0.0;
+    if (stream >> baseline) engine.setBaseline(baseline);
+  } else if (command == "READING") {
+    double value = 0.0;
+    if (stream >> value) engine.setSensorReading(value);
+  }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -369,6 +460,7 @@ int main(int argc, char** argv) {
   double baseline = 0.0;
   int ticks = 1;
   int intervalMs = static_cast<int>(kTickIntervalMs);
+  bool listen = false;
 
   for (int index = 1; index < argc; ++index) {
     const std::string argument = argv[index];
@@ -376,19 +468,40 @@ int main(int argc, char** argv) {
     if (argument == "--baseline" && index + 1 < argc) baseline = parseDouble(argv[++index], 0.0);
     if (argument == "--ticks" && index + 1 < argc) ticks = parseInt(argv[++index], 1);
     if (argument == "--interval-ms" && index + 1 < argc) intervalMs = parseInt(argv[++index], 3000);
+    if (argument == "--listen") listen = true;
   }
 
   if (mode != "SIMULATION") mode = "REAL_SYNC";
   RainEngine engine(mode, baseline);
   std::cout << "{\"type\":\"NATIVE_ENGINE_READY\",\"language\":\"C++17\",\"contract\":\"SENSOR_UPDATE\",\"mode\":\"" << mode << "\"}" << std::endl;
 
+  CommandQueue queue;
+  if (listen) std::thread(readCommands, std::ref(queue)).detach();
+
   for (int tick = 0; ticks == 0 || tick < ticks; ++tick) {
     const Reading reading = engine.tick();
     const auto events = engine.processAdvisories(reading);
     std::cout << engine.updateJson(reading, events) << std::endl;
-    if (ticks == 0 || tick + 1 < ticks) {
+    if (ticks != 0 && tick + 1 >= ticks) break;
+
+    if (!listen) {
       std::this_thread::sleep_for(std::chrono::milliseconds(intervalMs));
+      continue;
     }
+
+    // Wait for the next tick, waking early when a command arrives so the
+    // dashboard sees a mode change right away.
+    std::deque<std::string> pending;
+    bool closed = false;
+    {
+      std::unique_lock<std::mutex> lock(queue.mutex);
+      queue.ready.wait_for(lock, std::chrono::milliseconds(intervalMs),
+                           [&queue] { return !queue.lines.empty() || queue.closed; });
+      pending.swap(queue.lines);
+      closed = queue.closed;
+    }
+    for (const auto& line : pending) applyCommand(engine, line);
+    if (closed) break;
   }
   return 0;
 }

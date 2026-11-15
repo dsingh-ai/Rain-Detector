@@ -7,6 +7,9 @@ dist/
 build/
 *.dist
 native/rain_engine
+native/rain_engine.exe
+native/rain_engine.old-*
+native/rain_engine.build-*
 native/build/
 
 # Environment variables
@@ -17,7 +20,8 @@ native/build/
 .env.production.local
 
 # IDE and editor files
-.vscode/
+.vscode/*
+!.vscode/tasks.json
 .idea/
 *.swp
 *.swo
@@ -113,3 +117,5 @@ temp/
 # Manus version file (auto-generated, not part of source)
 client/public/__manus__/version.json
 .project-config.json
+tests/test_engine
+tests/test_engine.exe

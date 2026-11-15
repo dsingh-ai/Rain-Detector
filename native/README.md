@@ -23,4 +23,17 @@ cmake --build native/build
 ./native/rain_engine --mode SIMULATION --ticks 10 --interval-ms 300
 ```
 
-`--mode REAL_SYNC --baseline 0` is the default. Use `--ticks 0` for a continuous process. The current React dashboard still uses its browser-safe demo fallback unless a WebSocket adapter is explicitly connected.
+`--mode REAL_SYNC --baseline 0` is the default. Use `--ticks 0` for a continuous process.
+
+## How the dashboard uses it
+
+`pnpm dev` and `pnpm start` both start this engine automatically through `server/rainEngine.ts` (compiling it first with `c++`/`g++`/`clang++` if `native/rain_engine(.exe)` is missing or older than the source). The engine runs with `--listen`, which accepts commands on stdin:
+
+| Command | Effect |
+|---|---|
+| `MODE SIMULATION` | Switch to storm simulation (a storm starts immediately) |
+| `MODE REAL_SYNC` | Follow the live-weather baseline again |
+| `BASELINE <0-100>` | Intensity to follow in `REAL_SYNC`; the dashboard sends it from the selected place's live precipitation |
+| `READING <0-100>` | One reading from a hardware rain sensor; sensor readings drive the engine while they keep arriving (see `hardware/README.md`) |
+
+The server relays every `SENSOR_UPDATE` line to the browser over Server-Sent Events (`GET /api/engine/stream`) and forwards the dashboard's mode/baseline changes (`POST /api/engine/command`). The chart, gauge, rain level and automation states all come from this engine; the top bar shows **C++ engine live** when connected. If no compiler is available, the dashboard follows the live-weather value in the browser and shows "Engine offline".

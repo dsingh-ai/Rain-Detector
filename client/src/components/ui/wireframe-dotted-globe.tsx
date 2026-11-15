@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent as ReactPointerEvent, type WheelEvent as ReactWheelEvent } from "react";
+import { useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent as ReactPointerEvent } from "react";
 // Vercel/shadcn monochrome globe: black sphere, white cartographic hierarchy, graphite grid, and a white selected-location signal.
 import * as d3 from "d3";
 import type { WeatherPlace } from "../../lib/weather";
@@ -54,6 +54,46 @@ function generateDotsInFeature(feature: any, dotSpacing = 16): DotData[] {
   return dots;
 }
 
+// Land dots never change, so they are cached per browser after the first visit.
+const DOTS_CACHE_KEY = "raindetector:globe-dots:v1";
+
+function readCachedDots(): number[] | null {
+  try {
+    const raw = window.localStorage.getItem(DOTS_CACHE_KEY);
+    const parsed = raw ? JSON.parse(raw) : null;
+    return Array.isArray(parsed) && parsed.length > 0 ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeCachedDots(flat: number[]) {
+  try {
+    window.localStorage.setItem(DOTS_CACHE_KEY, JSON.stringify(flat.map((value) => Math.round(value * 100) / 100)));
+  } catch {
+    // Storage may be full or blocked; the dots are simply rebuilt next time.
+  }
+}
+
+// Unit vectors let each frame skip the far side of the globe with one dot product per land dot.
+type DotField = { x: Float32Array; y: Float32Array; z: Float32Array; count: number };
+
+function buildDotField(flat: number[]): DotField {
+  const count = Math.floor(flat.length / 2);
+  const field: DotField = { x: new Float32Array(count), y: new Float32Array(count), z: new Float32Array(count), count };
+  for (let index = 0; index < count; index++) {
+    const lambda = (flat[index * 2] * Math.PI) / 180;
+    const phi = (flat[index * 2 + 1] * Math.PI) / 180;
+    field.x[index] = Math.cos(phi) * Math.cos(lambda);
+    field.y[index] = Math.cos(phi) * Math.sin(lambda);
+    field.z[index] = Math.sin(phi);
+  }
+  return field;
+}
+
+const GRATICULE = d3.geoGraticule()();
+const AUTO_ROTATE_DEGREES_PER_SECOND = 2.7;
+
 export default function RotatingEarth({ width = 800, height = 600, className = "", selectedPlace, onPickCoordinates }: RotatingEarthProps) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const shellRef = useRef<HTMLDivElement>(null);
@@ -86,7 +126,9 @@ export default function RotatingEarth({ width = 800, height = 600, className = "
     let animationFrame = 0;
     let resizeFrame = 0;
     let landFeatures: any = null;
-    let allDots: DotData[] = [];
+    let dotField: DotField | null = null;
+    let isVisible = true;
+    let lastFrameTime = 0;
     const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
 
     const resize = () => {
@@ -134,9 +176,8 @@ export default function RotatingEarth({ width = 800, height = 600, className = "
       context.stroke();
 
       if (landFeatures) {
-        const graticule = d3.geoGraticule();
         context.beginPath();
-        path(graticule());
+        path(GRATICULE);
         context.strokeStyle = "rgba(250,250,250,.18)";
         context.lineWidth = Math.max(.5, scaleFactor);
         context.stroke();
@@ -146,15 +187,33 @@ export default function RotatingEarth({ width = 800, height = 600, className = "
         context.strokeStyle = "rgba(250,250,250,.84)";
         context.lineWidth = Math.max(.6, scaleFactor);
         context.stroke();
+      }
 
-        allDots.forEach((dot) => {
-          const projected = projection([dot.lng, dot.lat]);
-          if (!projected) return;
-          context.beginPath();
-          context.arc(projected[0], projected[1], Math.max(.7, 1.05 * scaleFactor), 0, Math.PI * 2);
-          context.fillStyle = "rgba(212,212,216,.82)";
-          context.fill();
-        });
+      if (dotField) {
+        // Only the hemisphere facing the viewer is drawn, and all dots go into one path and one fill.
+        // Same result as projection([lng, lat]) for an orthographic projection with rotate([λ, φ, 0]),
+        // but done with precomputed unit vectors instead of trigonometry per dot.
+        const [rotateLambda, rotatePhi] = projection.rotate();
+        const [translateX, translateY] = projection.translate();
+        const lambda = (rotateLambda * Math.PI) / 180;
+        const phi = (rotatePhi * Math.PI) / 180;
+        const cosLambda = Math.cos(lambda);
+        const sinLambda = Math.sin(lambda);
+        const cosPhi = Math.cos(phi);
+        const sinPhi = Math.sin(phi);
+        const size = Math.max(1.3, 1.9 * scaleFactor);
+        const half = size / 2;
+        const { x, y, z, count } = dotField;
+        context.beginPath();
+        for (let index = 0; index < count; index++) {
+          const x1 = x[index] * cosLambda - y[index] * sinLambda;
+          if (x1 * cosPhi - z[index] * sinPhi <= 0.02) continue; // far side of the globe
+          const y1 = x[index] * sinLambda + y[index] * cosLambda;
+          const k = z[index] * cosPhi + x1 * sinPhi;
+          context.rect(translateX + currentScale * y1 - half, translateY - currentScale * k - half, size, size);
+        }
+        context.fillStyle = "rgba(212,212,216,.82)";
+        context.fill();
       }
 
       const selected = selectedPlaceRef.current;
@@ -185,11 +244,24 @@ export default function RotatingEarth({ width = 800, height = 600, className = "
         const response = await fetch(WORLD_DATA_URL);
         if (!response.ok) throw new Error("Failed to load land data");
         landFeatures = await response.json();
-        allDots = landFeatures.features.flatMap((feature: any) => generateDotsInFeature(feature));
-        if (!disposed) {
-          setIsLoading(false);
-          render();
+        if (disposed) return;
+        // Coastlines appear straight away; the dots follow without freezing the page.
+        setIsLoading(false);
+        render();
+        let flat = readCachedDots();
+        if (!flat) {
+          flat = [];
+          for (const feature of landFeatures.features) {
+            if (disposed) return;
+            for (const dot of generateDotsInFeature(feature)) flat.push(dot.lng, dot.lat);
+            // Yield between land masses so scrolling and clicks stay responsive.
+            await new Promise<void>((resolve) => window.setTimeout(resolve, 0));
+          }
+          writeCachedDots(flat);
         }
+        if (disposed) return;
+        dotField = buildDotField(flat);
+        render();
       } catch {
         if (!disposed) {
           setError("The land map could not load. Weather lookup is still available from the search and location controls.");
@@ -204,9 +276,30 @@ export default function RotatingEarth({ width = 800, height = 600, className = "
     observer.observe(shell);
     loadWorldData();
 
-    const animate = () => {
-      if (!pausedRef.current) {
-        rotationRef.current[0] += 0.045;
+    // Pause the spin while the globe is scrolled out of view.
+    const visibilityObserver = new IntersectionObserver(([entry]) => {
+      isVisible = entry?.isIntersecting ?? true;
+    });
+    visibilityObserver.observe(shell);
+
+    // Scrolling over the globe zooms it instead of scrolling the page (needs a non-passive listener).
+    const handleWheel = (event: WheelEvent) => {
+      const projection = projectionRef.current;
+      if (!projection) return;
+      event.preventDefault();
+      const nextScale = projection.scale() * (event.deltaY > 0 ? 0.92 : 1.08);
+      projection.scale(Math.max(scaleRef.current * 0.72, Math.min(scaleRef.current * 1.7, nextScale)));
+      renderRef.current();
+    };
+    canvas.addEventListener("wheel", handleWheel, { passive: false });
+
+    const animate = (time: number) => {
+      // Time-based spin keeps the same speed on 60 Hz, 120 Hz and slower screens.
+      const elapsed = lastFrameTime ? Math.min(time - lastFrameTime, 100) : 16.7;
+      lastFrameTime = time;
+      // Spins even when Windows "Animation effects" is off, as the globe always did.
+      if (!pausedRef.current && isVisible) {
+        rotationRef.current[0] += (AUTO_ROTATE_DEGREES_PER_SECOND * elapsed) / 1000;
         projectionRef.current?.rotate(rotationRef.current);
         render();
       }
@@ -217,6 +310,8 @@ export default function RotatingEarth({ width = 800, height = 600, className = "
     return () => {
       disposed = true;
       observer.disconnect();
+      visibilityObserver.disconnect();
+      canvas.removeEventListener("wheel", handleWheel);
       window.cancelAnimationFrame(animationFrame);
       window.cancelAnimationFrame(resizeFrame);
     };
@@ -261,14 +356,10 @@ export default function RotatingEarth({ width = 800, height = 600, className = "
     if (wasClick) pickFromPoint(event.clientX, event.clientY);
   };
 
-  const handleWheel = (event: ReactWheelEvent<HTMLCanvasElement>) => {
-    event.preventDefault();
-    const projection = projectionRef.current;
-    if (!projection) return;
-    const nextScale = projection.scale() * (event.deltaY > 0 ? 0.92 : 1.08);
-    projection.scale(Math.max(scaleRef.current * 0.72, Math.min(scaleRef.current * 1.7, nextScale)));
+  // Redraw the selection marker straight away, even while the spin is paused.
+  useEffect(() => {
     renderRef.current();
-  };
+  }, [selectedPlace]);
 
   const handleKeyDown = (event: ReactKeyboardEvent<HTMLCanvasElement>) => {
     if (event.key !== "Enter" && event.key !== " ") return;
@@ -279,7 +370,7 @@ export default function RotatingEarth({ width = 800, height = 600, className = "
 
   return (
     <div ref={shellRef} className={`dotted-globe-shell ${className}`}>
-      <canvas ref={canvasRef} className="dotted-globe-canvas" role="button" tabIndex={0} aria-busy={isLoading} aria-label="Click anywhere on the dotted earth to view weather for that location" onPointerDown={handlePointerDown} onPointerMove={handlePointerMove} onPointerUp={handlePointerUp} onPointerCancel={handlePointerUp} onWheel={handleWheel} onKeyDown={handleKeyDown} />
+      <canvas ref={canvasRef} className="dotted-globe-canvas" role="button" tabIndex={0} aria-busy={isLoading} aria-label="Click anywhere on the dotted earth to view weather for that location" onPointerDown={handlePointerDown} onPointerMove={handlePointerMove} onPointerUp={handlePointerUp} onPointerCancel={handlePointerUp} onKeyDown={handleKeyDown} />
       {isLoading && <div className="dotted-globe-status">Loading land signal…</div>}
       {error && <div className="dotted-globe-status is-error">{error}</div>}
       <div className="globe-caption"><span><i /> Click the earth for live weather</span><span>Drag to rotate · Scroll to zoom</span></div>

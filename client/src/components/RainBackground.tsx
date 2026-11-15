@@ -1,6 +1,6 @@
 // Weather Office Editorial: the rain layer is atmospheric evidence, never foreground UI. Keep it quiet, low-opacity, and below the dashboard story.
 /* Monochrome Weather Office atmosphere: visible silver rain and restrained lightning add storm depth behind, never over, the operational dashboard. */
-import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
 
 type RainDrop = {
   id: number;
@@ -57,7 +57,8 @@ function makeBoltPath() {
   return path;
 }
 
-export function RainBackground({
+// Memoised so dashboard updates every few seconds never re-render (or reshuffle) the rain.
+export const RainBackground = memo(function RainBackground({
   intensity = 160,
   speed = 1.05,
   color = "rgba(250, 250, 250, .72)",
@@ -76,7 +77,11 @@ export function RainBackground({
   const timeoutRef = useRef<number | null>(null);
   const thunderTimeoutRef = useRef<number | null>(null);
   const audioContextRef = useRef<AudioContext | null>(null);
-  const drops = useMemo(() => createRainDrops(intensity, speed, dropSize), [intensity, speed, dropSize]);
+  // Depend on the numbers, not the object, so a new { min, max } literal does not regenerate every drop.
+  const dropMin = dropSize.min;
+  const dropMax = dropSize.max;
+  const drops = useMemo(() => createRainDrops(intensity, speed, { min: dropMin, max: dropMax }), [intensity, speed, dropMin, dropMax]);
+  const boltPaths = useMemo(() => (lightning?.type === "bolt" ? [makeBoltPath(), makeBoltPath()] : null), [lightning]);
 
   const armThunder = useCallback(() => {
     if (!thunderEnabled || audioContextRef.current) return;
@@ -143,11 +148,11 @@ export function RainBackground({
   return (
     <div className={`rain-background ${className}`} aria-hidden="true">
       {lightning?.type === "flash" && <div className="rain-lightning-flash" style={{ opacity: lightning.intensity, animationDuration: `${lightning.duration}ms` }} />}
-      {lightning?.type === "bolt" && <svg className="rain-lightning-bolt" style={{ animationDuration: `${lightning.duration}ms` }} viewBox="0 0 100 100" preserveAspectRatio="none"><path d={makeBoltPath()} /><path d={makeBoltPath()} className="secondary-bolt" /></svg>}
+      {lightning?.type === "bolt" && boltPaths && <svg className="rain-lightning-bolt" style={{ animationDuration: `${lightning.duration}ms` }} viewBox="0 0 100 100" preserveAspectRatio="none"><path d={boltPaths[0]} /><path d={boltPaths[1]} className="secondary-bolt" /></svg>}
       <div className="rain-drop-field" style={{ transform: `rotate(${angle}deg)` }}>
         {drops.map((drop) => <span key={drop.id} className="rain-drop" style={{ left: `${drop.left}%`, width: `${drop.size}px`, height: `${drop.size * 11}px`, opacity: drop.opacity, background: `linear-gradient(to bottom, transparent, ${color})`, animationDuration: `${drop.duration}s`, animationDelay: `${drop.delay}s` } as CSSProperties} />)}
       </div>
       <div className="rain-background-content">{children}</div>
     </div>
   );
-}
+});

@@ -1,0 +1,15 @@
+{
+  // Terminal > Run Task... > "Start RainDetector" (or Ctrl+Shift+B) launches the dashboard and the C++ engine.
+  "version": "2.0.0",
+  "tasks": [
+    {
+      "label": "Start RainDetector",
+      "type": "shell",
+      "command": "pnpm dev --open",
+      "isBackground": true,
+      "problemMatcher": [],
+      "group": { "kind": "build", "isDefault": true },
+      "presentation": { "reveal": "always", "panel": "dedicated" }
+    }
+  ]
+}

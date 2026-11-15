@@ -35,7 +35,7 @@ import { RainBackground } from "../components/RainBackground";
 import { GlobeWeather } from "../components/GlobeWeather";
 import { useWeatherVoiceAlerts } from "../hooks/useWeatherVoiceAlerts";
 import { reverseGeocodeWithGoogle } from "../lib/googleGeocoding";
-import { WEATHER_PLACES, weatherCodeToEmoji, weatherCodeToSummary, type WeatherPlace } from "../lib/weather";
+import { WEATHER_PLACES, currentRainLevel, fetchPlaceWeather, isThunderstorm, localClock, weatherCodeToSummary, type HourForecast, type WeatherPlace } from "../lib/weather";
 
 type RainLevel = "NO_RAIN" | "LIGHT" | "MODERATE" | "HEAVY";
 type Tone = "teal" | "saffron" | "rust" | "blue";
@@ -44,7 +44,9 @@ type LocationStatus = "idle" | "requesting" | "located" | "denied" | "unavailabl
 type Reading = {
   value: number;
   time: string;
+  timestamp: string;
   level: RainLevel;
+  source: "REAL_SYNC" | "SIMULATION" | "SENSOR" | "BROWSER";
 };
 
 type Action = {
@@ -62,6 +64,8 @@ const RADAR_URL = "/assets/raindetector-radar.webp";
 const DRIZZLE_URL = "/assets/forecast-drizzle.webp";
 const CLEAR_URL = "/assets/forecast-clear.webp";
 const LOGO_URL = "/assets/raindetector-logo.webp";
+// A stable object, so the memoised rain layer is not re-rendered on every reading.
+const RAIN_DROP_SIZE = { min: 1.2, max: 2.5 };
 
 const LEVEL_COPY: Record<RainLevel, { label: string; tone: Tone; note: string }> = {
   NO_RAIN: { label: "No rain", tone: "teal", note: "Clear enough to leave the windows open." },
@@ -70,26 +74,29 @@ const LEVEL_COPY: Record<RainLevel, { label: string; tone: Tone; note: string }>
   HEAVY: { label: "Heavy rain", tone: "rust", note: "Visibility and road conditions may be affected." },
 };
 
+const EVENT_ICONS: Record<string, typeof Umbrella> = { umbrella: Umbrella, windows: HomeIcon, laundry: Waves, driving: Wind };
+// The engine's advisory thresholds, shown next to each rule.
+const RULE_TEXT: Record<string, string> = { umbrella: "On from light rain.", windows: "On from moderate rain.", laundry: "On from light rain.", driving: "On in heavy rain." };
+const NAV_TARGETS: Record<string, string> = { Overview: "section-overview", "Live readings": "section-live", Automation: "section-automation", History: "section-history" };
+const NAME_STORAGE_KEY = "raindetector:display-name";
+
+function initialsOf(name: string) {
+  const parts = name.trim().split(/\s+/).filter(Boolean);
+  return (parts.length ? parts.slice(0, 2).map((part) => part[0]!.toUpperCase()).join("") : "RD");
+}
+
+// Keeps at most `limit` evenly spaced points so an hour of readings draws quickly.
+function downsample<T>(items: T[], limit: number) {
+  if (items.length <= limit) return items;
+  const step = items.length / limit;
+  return Array.from({ length: limit }, (_, index) => items[Math.min(items.length - 1, Math.round(index * step))]);
+}
+
 const navItems = [
   { label: "Overview", icon: HomeIcon },
   { label: "Live readings", icon: Activity },
   { label: "Automation", icon: SlidersHorizontal },
   { label: "History", icon: Waves },
-];
-
-const baseReadings: Reading[] = [
-  { value: 9, time: "10:42", level: "NO_RAIN" },
-  { value: 12, time: "10:45", level: "NO_RAIN" },
-  { value: 10, time: "10:48", level: "NO_RAIN" },
-  { value: 18, time: "10:51", level: "LIGHT" },
-  { value: 16, time: "10:54", level: "LIGHT" },
-  { value: 21, time: "10:57", level: "LIGHT" },
-  { value: 17, time: "11:00", level: "LIGHT" },
-  { value: 14, time: "11:03", level: "NO_RAIN" },
-  { value: 12, time: "11:06", level: "NO_RAIN" },
-  { value: 15, time: "11:09", level: "LIGHT" },
-  { value: 12, time: "11:12", level: "NO_RAIN" },
-  { value: 11, time: "11:15", level: "NO_RAIN" },
 ];
 
 function getLevel(value: number): RainLevel {
@@ -101,6 +108,11 @@ function getLevel(value: number): RainLevel {
 
 function formatTime(date = new Date()) {
   return date.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+}
+
+// Readings arrive every 3 seconds, so their timestamps need seconds to be told apart.
+function formatReadingTime(date = new Date()) {
+  return date.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
 }
 
 function distanceBetweenCoordinates(first: { latitude: number; longitude: number }, second: { latitude: number; longitude: number }) {
@@ -200,12 +212,6 @@ async function reverseLookupCoordinates(latitude: number, longitude: number): Pr
   return result;
 }
 
-function makeDemoReading(previous: number): Reading {
-  const drift = (Math.random() - 0.54) * 9;
-  const value = Math.max(3, Math.min(96, Number((previous + drift).toFixed(1))));
-  return { value, time: formatTime(), level: getLevel(value) };
-}
-
 function getToneClass(tone: Tone) {
   return `tone-${tone}`;
 }
@@ -227,85 +233,216 @@ function buildAreaPath(readings: Reading[], width: number, height: number, paddi
   return `${line} L${width - padding},${height - padding} L${padding},${height - padding} Z`;
 }
 
-function useRainData() {
-  const [readings, setReadings] = useState<Reading[]>(baseReadings);
-  const [connection, setConnection] = useState<"connected" | "demo">("demo");
-  const [location, setLocation] = useState("New Delhi, IN");
-  const [mode, setMode] = useState<"REAL_SYNC" | "SIMULATION">("REAL_SYNC");
+// Messages produced by the C++ engine (native/rain_engine.cpp) and relayed by server/rainEngine.ts.
+type SyncMode = "REAL_SYNC" | "SIMULATION";
+// Where a reading came from: the engine's modes, a hardware sensor, or the browser fallback.
+type ReadingSource = SyncMode | "SENSOR" | "BROWSER";
+type EngineState = "starting" | "compiling" | "running" | "unavailable";
+type Connection = "connecting" | "connected" | "reconnecting" | "offline";
+type EngineDeviceState = { id: string; state: "active" | "inactive"; statusLabel: string };
+type EngineUpdate = {
+  type: "SENSOR_UPDATE";
+  reading: { timestamp: string; smoothed: number; level: { key: RainLevel }; syncMode: ReadingSource };
+  deviceStates?: EngineDeviceState[];
+  newEvents?: EngineEvent[];
+  stats?: { syncMode?: SyncMode };
+};
+type HistoryPoint = { timestamp: string; smoothed: number; level: RainLevel; source: ReadingSource };
+type EngineMessage =
+  | EngineUpdate
+  | { type: "HISTORY"; readings: HistoryPoint[]; events: EngineEvent[]; latest: EngineUpdate | null }
+  | { type: "ENGINE_STATUS"; state: EngineState; mode: SyncMode };
+
+// One hour of readings at the 3-second tick, the same capacity as the engine's queue.
+const HISTORY_CAPACITY = 1200;
+const LIVE_WINDOW = 24;
+const EVENT_LOG_LIMIT = 50;
+const TICK_MS = 3000;
+// Same rule as the engine's live-weather mode: close a fifth of the gap each tick.
+const LIVE_FOLLOW_RATE = 0.2;
+
+// Bounded FIFO: append at the rear, drop the oldest from the front once full.
+function enqueueReading(queue: Reading[], reading: Reading) {
+  const next = queue.length >= HISTORY_CAPACITY ? queue.slice(queue.length - HISTORY_CAPACITY + 1) : queue.slice();
+  next.push(reading);
+  return next;
+}
+
+// Newest first, capped.
+function addEvents(current: EngineEvent[], incoming: EngineEvent[] | undefined) {
+  if (!incoming?.length) return current;
+  return [...[...incoming].reverse(), ...current].slice(0, EVENT_LOG_LIMIT);
+}
+
+function readingFromPoint(point: HistoryPoint): Reading {
+  return { value: point.smoothed, time: formatReadingTime(new Date(point.timestamp)), timestamp: point.timestamp, level: point.level, source: point.source };
+}
+
+function readingFromUpdate(update: EngineUpdate): Reading {
+  return readingFromPoint({ timestamp: update.reading.timestamp, smoothed: update.reading.smoothed, level: update.reading.level.key, source: update.reading.syncMode });
+}
+
+function sendEngineCommand(command: { type: "SET_MODE"; mode: SyncMode } | { type: "SET_BASELINE"; baseline: number }) {
+  void fetch("/api/engine/command", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(command) }).catch(() => {
+    // The engine is offline; the browser fallback keeps following live weather meanwhile.
+  });
+}
+
+// Maps a rain rate (mm per hour) onto the engine's 0–100 intensity scale,
+// lining up with its level thresholds: light from 15, moderate from 40, heavy from 65.
+function precipitationToIntensity(millimetresPerHour: number) {
+  const points: Array<[number, number]> = [[0, 0], [0.1, 15], [2.5, 40], [7.6, 65], [20, 100]];
+  if (millimetresPerHour <= 0) return 0;
+  for (let index = 1; index < points.length; index++) {
+    const [x1, y1] = points[index];
+    if (millimetresPerHour <= x1) {
+      const [x0, y0] = points[index - 1];
+      return y0 + ((millimetresPerHour - x0) / (x1 - x0)) * (y1 - y0);
+    }
+  }
+  return 100;
+}
+
+function sentenceCase(label: string) {
+  const lower = label.toLowerCase();
+  return lower.charAt(0).toUpperCase() + lower.slice(1);
+}
+
+/**
+ * Live rain readings. The C++ engine is the source whenever it is running. If it cannot run
+ * (no compiler, server offline), the browser follows the same live-weather value itself so the
+ * dashboard still shows real data rather than invented numbers.
+ */
+function useRainData(liveIntensity: number | null) {
+  const [readings, setReadings] = useState<Reading[]>([]);
+  const [connection, setConnection] = useState<Connection>("connecting");
+  const [engineState, setEngineState] = useState<EngineState>("starting");
+  const [mode, setMode] = useState<SyncMode>("REAL_SYNC");
+  const [deviceStates, setDeviceStates] = useState<Record<string, EngineDeviceState>>({});
+  const [events, setEvents] = useState<EngineEvent[]>([]);
+  const [lastUpdateAt, setLastUpdateAt] = useState<number | null>(null);
+  const liveIntensityRef = useRef(liveIntensity);
+  liveIntensityRef.current = liveIntensity;
+  const engineLiveRef = useRef(false);
 
   useEffect(() => {
-    let ws: WebSocket | null = null;
-    let demoTimer: number | undefined;
-    let hasLiveData = false;
+    let fallbackTimer: number | undefined;
 
-    const startDemo = () => {
-      if (demoTimer) return;
-      setConnection("demo");
-      demoTimer = window.setInterval(() => {
-        setReadings((current) => [...current.slice(-23), makeDemoReading(current[current.length - 1]?.value ?? 12)]);
-      }, 3400);
+    // Browser fallback: follows the live-weather intensity with the engine's rule. No random values.
+    const startFallback = () => {
+      engineLiveRef.current = false;
+      setDeviceStates({});
+      setConnection("offline");
+      if (fallbackTimer) return;
+      fallbackTimer = window.setInterval(() => {
+        const target = liveIntensityRef.current;
+        if (target === null) return;
+        setReadings((current) => {
+          const previous = current[current.length - 1]?.value ?? target;
+          const value = Number((previous + (target - previous) * LIVE_FOLLOW_RATE).toFixed(2));
+          const now = new Date();
+          return enqueueReading(current, { value, time: formatReadingTime(now), timestamp: now.toISOString(), level: getLevel(value), source: "BROWSER" });
+        });
+        setLastUpdateAt(Date.now());
+      }, TICK_MS);
     };
 
-    try {
-      const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
-      ws = new WebSocket(`${protocol}//${window.location.host}`);
-      ws.onopen = () => setConnection("connected");
-      ws.onmessage = (event) => {
-        try {
-          const message = JSON.parse(event.data);
-          if (message.type === "INIT" && message.userLocation?.city) setLocation(message.userLocation.city);
-          if (message.type === "SENSOR_UPDATE") {
-            hasLiveData = true;
-            const reading = message.reading;
-            setReadings((current) => [...current.slice(-23), { value: reading.smoothed, time: formatTime(new Date(reading.timestamp)), level: reading.level.key }]);
-          }
-        } catch {
-          // Keep the dashboard readable even if an upstream message is malformed.
-        }
-      };
-      ws.onerror = () => {
-        if (!hasLiveData) startDemo();
-      };
-      ws.onclose = () => {
-        if (!hasLiveData) startDemo();
-      };
-    } catch {
-      startDemo();
+    const stopFallback = () => {
+      if (fallbackTimer) window.clearInterval(fallbackTimer);
+      fallbackTimer = undefined;
+    };
+
+    const showUpdate = (update: EngineUpdate) => {
+      stopFallback();
+      engineLiveRef.current = true;
+      setConnection("connected");
+      setEngineState("running");
+      setLastUpdateAt(Date.now());
+      if (update.stats?.syncMode) setMode(update.stats.syncMode);
+      if (update.deviceStates) setDeviceStates(Object.fromEntries(update.deviceStates.map((device) => [device.id, device])));
+    };
+
+    if (typeof EventSource === "undefined") {
+      startFallback();
+      return stopFallback;
     }
 
+    const source = new EventSource("/api/engine/stream");
+    source.onmessage = (event) => {
+      try {
+        const message = JSON.parse(event.data) as EngineMessage;
+        if (message.type === "ENGINE_STATUS") {
+          setEngineState(message.state);
+          setMode(message.mode);
+          if (message.state === "unavailable") startFallback();
+        } else if (message.type === "HISTORY") {
+          if (message.readings.length) setReadings(message.readings.slice(-HISTORY_CAPACITY).map(readingFromPoint));
+          setEvents([...message.events].reverse().slice(0, EVENT_LOG_LIMIT));
+          if (message.latest) showUpdate(message.latest);
+        } else if (message.type === "SENSOR_UPDATE") {
+          const reading = readingFromUpdate(message);
+          // Readings made by the browser fallback are replaced once the engine is back.
+          setReadings((current) => enqueueReading(engineLiveRef.current ? current : current.filter((item) => item.source !== "BROWSER"), reading));
+          setEvents((current) => addEvents(current, message.newEvents));
+          showUpdate(message);
+        }
+      } catch {
+        // Ignore a malformed message; the next reading arrives in 3 seconds.
+      }
+    };
+    // EventSource reconnects by itself. Keep the real series on screen while it does.
+    source.onerror = () => {
+      if (engineLiveRef.current) setConnection("reconnecting");
+      else startFallback();
+    };
+
     return () => {
-      if (demoTimer) window.clearInterval(demoTimer);
-      ws?.close();
+      stopFallback();
+      source.close();
     };
   }, []);
 
-  return { readings, connection, location, mode, setMode };
+  const changeMode = useCallback((next: SyncMode) => {
+    setMode(next);
+    sendEngineCommand({ type: "SET_MODE", mode: next });
+  }, []);
+
+  return { readings, connection, engineState, mode, changeMode, deviceStates, events, lastUpdateAt };
 }
 
-async function fetchPlaceWeather(place: WeatherPlace): Promise<WeatherPlace> {
-  const url = new URL("https://api.open-meteo.com/v1/forecast");
-  url.searchParams.set("latitude", String(place.latitude));
-  url.searchParams.set("longitude", String(place.longitude));
-  url.searchParams.set("current", "temperature_2m,relative_humidity_2m,precipitation,weather_code,wind_speed_10m");
-  url.searchParams.set("hourly", "precipitation_probability");
-  url.searchParams.set("forecast_days", "1");
-  url.searchParams.set("timezone", "auto");
-  const response = await fetch(url);
-  if (!response.ok) throw new Error("Weather service unavailable");
-  const data = await response.json() as { current?: Record<string, number>; hourly?: { precipitation_probability?: number[] }; timezone?: string };
-  const current = data.current ?? {};
-  return {
-    ...place,
-    emoji: weatherCodeToEmoji(current.weather_code),
-    summary: weatherCodeToSummary(current.weather_code),
-    temperature: Math.round(current.temperature_2m ?? place.temperature),
-    humidity: Math.round(current.relative_humidity_2m ?? place.humidity),
-    wind: Math.round(current.wind_speed_10m ?? place.wind),
-    rainChance: Math.round(data.hourly?.precipitation_probability?.[0] ?? place.rainChance),
-    precipitation: Number((current.precipitation ?? place.precipitation).toFixed(1)),
-    timezone: data.timezone ?? place.timezone,
-  };
+// How often live weather is re-fetched; Open-Meteo updates current conditions every 15 minutes.
+const WEATHER_REFRESH_MS = 10 * 60 * 1000;
+
+function hourLabel(isoLocal: string) {
+  return `${isoLocal.slice(11, 13)}:00`;
 }
+
+// Plain-language summary of a few forecast hours, used by the outlook and the forecast ribbon.
+function describeHours(hours: HourForecast[]) {
+  if (!hours.length) return { title: "No forecast yet", advice: "Waiting for live data", wet: false, peakChance: 0, total: 0 };
+  const peakChance = Math.max(...hours.map((hour) => hour.probability));
+  const total = Number(hours.reduce((sum, hour) => sum + hour.precipitation, 0).toFixed(1));
+  // Hourly totals are mm per hour, so the wettest hour gives the expected intensity.
+  const wettestHour = Math.max(...hours.map((hour) => hour.precipitation));
+  const thunder = hours.some((hour) => isThunderstorm(hour.code));
+  if (thunder) return { title: "Thunderstorms possible", advice: "Stay indoors if you can", wet: true, peakChance, total };
+  if (total >= 0.1) {
+    const title = wettestHour >= 7.6 ? "Heavy rain" : wettestHour >= 2.5 ? "Moderate rain" : "Light rain";
+    return { title, advice: wettestHour >= 2.5 ? "Rain likely — plan indoors" : "Carry an umbrella", wet: true, peakChance, total };
+  }
+  if (peakChance >= 40) return { title: "Showers possible", advice: "Keep an umbrella handy", wet: true, peakChance, total };
+  return { title: "Dry", advice: "Good time to head out", wet: false, peakChance, total };
+}
+
+function greetingFor(date: Date) {
+  const hour = date.getHours();
+  if (hour < 5) return "Good evening";
+  if (hour < 12) return "Good morning";
+  if (hour < 17) return "Good afternoon";
+  return "Good evening";
+}
+
+type EngineEvent = { id: string; timestamp: string; deviceId: string; deviceName: string; message: string; type: "action" | "reverse" };
 
 function MiniGauge({ value }: { value: number }) {
   const radius = 84;
@@ -350,7 +487,8 @@ function Chart({ readings }: { readings: Reading[] }) {
         <path d={linePath} className="chart-line" />
         {last && <circle cx={width - 16} cy={height - 16 - (last.value / 100) * (height - 32)} r="5" className="chart-dot" />}
       </svg>
-      <div className="chart-x-labels"><span>10:00</span><span>10:30</span><span>11:00</span><span>Now</span></div>
+      {/* Real times of the readings on screen: oldest, one-third, two-thirds, newest. */}
+      <div className="chart-x-labels">{[0, Math.round((readings.length - 1) / 3), Math.round(((readings.length - 1) * 2) / 3)].map((index, position) => <span key={position}>{readings[index]?.time ?? ""}</span>)}<span>Now</span></div>
     </div>
   );
 }
@@ -360,7 +498,11 @@ function Toast({ message, onClose }: { message: string; onClose: () => void }) {
 }
 
 export default function Home() {
-  const { readings, connection, location, mode, setMode } = useRainData();
+  const [selectedPlace, setSelectedPlace] = useState<WeatherPlace>(WEATHER_PLACES[0]);
+  const [selectedWeather, setSelectedWeather] = useState<WeatherPlace>(WEATHER_PLACES[0]);
+  // Live intensity for the selected place; null until a real observation has arrived.
+  const liveIntensity = selectedWeather.observedAt ? precipitationToIntensity(selectedWeather.precipitation) : null;
+  const { readings, connection, engineState, mode, changeMode, deviceStates, events, lastUpdateAt } = useRainData(liveIntensity);
   const [activeNav, setActiveNav] = useState("Overview");
   const [toast, setToast] = useState("");
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
@@ -369,9 +511,26 @@ export default function Home() {
   const handlePreloaderComplete = useCallback(() => {
     setShowPreloader(false);
   }, []);
-  const [selectedPlace, setSelectedPlace] = useState<WeatherPlace>(WEATHER_PLACES[0]);
-  const [selectedWeather, setSelectedWeather] = useState<WeatherPlace>(WEATHER_PLACES[0]);
   const [placeQuery, setPlaceQuery] = useState("");
+  const [weatherError, setWeatherError] = useState(false);
+  const [chartPeriod, setChartPeriod] = useState<"live" | "hour">("live");
+  const [showAllEvents, setShowAllEvents] = useState(false);
+  const [showForecastDetails, setShowForecastDetails] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [seenEventCount, setSeenEventCount] = useState(0);
+  const [displayName, setDisplayName] = useState(() => {
+    try {
+      return window.localStorage.getItem(NAME_STORAGE_KEY) || "Daksh";
+    } catch {
+      return "Daksh";
+    }
+  });
+  // Re-render once a second so "last reading" ages and health stay current.
+  const [clockTick, setClockTick] = useState(() => Date.now());
+  useEffect(() => {
+    const timer = window.setInterval(() => setClockTick(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, []);
   const [isWeatherLoading, setIsWeatherLoading] = useState(false);
   const [locationStatus, setLocationStatus] = useState<LocationStatus>("idle");
   const [liveLocationEnabled, setLiveLocationEnabled] = useState(false);
@@ -379,16 +538,35 @@ export default function Home() {
   const locationWatchRef = useRef<number | null>(null);
   const lastTrackedCoordinatesRef = useRef<{ latitude: number; longitude: number } | null>(null);
   const liveLocationRequestRef = useRef(false);
-  const current = readings[readings.length - 1] ?? baseReadings[baseReadings.length - 1];
-  const level = LEVEL_COPY[current.level];
-  const peak = Math.max(...readings.map((reading) => reading.value));
-  const average = readings.reduce((sum, reading) => sum + reading.value, 0) / readings.length;
+  const hasReadings = readings.length > 0;
+  const current: Reading = readings[readings.length - 1] ?? { value: 0, time: "—", timestamp: "", level: "NO_RAIN", source: "BROWSER" };
+  const peak = hasReadings ? Math.max(...readings.map((reading) => reading.value)) : 0;
+  const average = hasReadings ? readings.reduce((sum, reading) => sum + reading.value, 0) / readings.length : 0;
+  const historyMinutes = Math.max(1, Math.round((readings.length * TICK_MS) / 60000));
   const trend = current.value - (readings[readings.length - 4]?.value ?? current.value);
   const locationWeather = selectedWeather.summary;
-  const selectedLevelKey: RainLevel = selectedWeather.rainChance >= 70 ? "HEAVY" : selectedWeather.rainChance >= 40 ? "MODERATE" : selectedWeather.rainChance >= 18 ? "LIGHT" : "NO_RAIN";
+  // The headline level comes from what is actually falling (rain rate and weather code), not from the
+  // probability of rain; the probability is shown separately as "Rain chance".
+  const hasLiveWeather = Boolean(selectedWeather.observedAt);
+  const selectedLevelKey: RainLevel = currentRainLevel(selectedWeather);
   const selectedLevel = LEVEL_COPY[selectedLevelKey];
+  const nextThreeHours = describeHours(selectedWeather.hourly?.slice(1, 4) ?? []);
+  const laterHours = describeHours(selectedWeather.hourly?.slice(4, 7) ?? []);
   const globePlaces = useMemo(() => WEATHER_PLACES.some((place) => place.id === selectedPlace.id) ? WEATHER_PLACES : [...WEATHER_PLACES, selectedPlace], [selectedPlace]);
-  const severeWeather = selectedWeather.summary.toLowerCase().includes("thunder") || current.value >= 65 || selectedWeather.rainChance >= 80;
+  const severeWeather = isThunderstorm(selectedWeather.weatherCode) || selectedLevelKey === "HEAVY" || current.value >= 65;
+  const now = new Date();
+  const todayLabel = now.toLocaleDateString(undefined, { weekday: "long", day: "numeric", month: "long", year: "numeric" });
+  const sensorReadingNow = current.source === "SENSOR";
+  // A connected rain sensor is the most local signal there is, so it leads the summary line.
+  const introCopy = sensorReadingNow
+    ? current.level === "NO_RAIN"
+      ? "Your rain sensor is dry right now. We’re watching it for you."
+      : `Your rain sensor reports ${LEVEL_COPY[current.level].label.toLowerCase()} right now. ${LEVEL_COPY[current.level].note}`
+    : !hasLiveWeather
+    ? "Fetching live weather for your area…"
+    : selectedLevelKey === "NO_RAIN"
+      ? nextThreeHours.wet ? `No rain right now, but ${nextThreeHours.title.toLowerCase()} in the next few hours.` : "Rain is quiet right now. We’re watching the horizon for you."
+      : `${selectedLevel.label} in ${selectedWeather.name} right now. ${selectedLevel.note}`;
   const voiceAlerts = useWeatherVoiceAlerts({
     locationKey: selectedWeather.id,
     locationName: selectedWeather.name,
@@ -397,37 +575,90 @@ export default function Home() {
     rainChance: selectedWeather.rainChance,
     rainIntensity: current.value,
     severe: severeWeather,
-    isLoading: isWeatherLoading,
+    // Never announce the built-in sample values; wait for a live observation.
+    isLoading: isWeatherLoading || !hasLiveWeather,
   });
 
-  const actions: Action[] = useMemo(() => [
-    { id: "umbrella", icon: Umbrella, title: "Carry an umbrella", detail: "Useful if you’re stepping out in the next hour.", active: current.value >= 15, state: current.value >= 15 ? "Recommended" : "Not needed", tone: "saffron" },
-    { id: "windows", icon: HomeIcon, title: "Close the windows", detail: "Keep home and balcony windows protected.", active: current.value >= 40, state: current.value >= 40 ? "Action required" : "Safe to open", tone: "blue" },
-    { id: "laundry", icon: Waves, title: "Bring laundry in", detail: "Outdoor clotheslines are exposed to rain.", active: current.value >= 15, state: current.value >= 15 ? "Bring indoors" : "Safe outdoors", tone: "teal" },
-    { id: "driving", icon: Wind, title: "Drive with caution", detail: "Wet roads can reduce grip and visibility.", active: current.value >= 65, state: current.value >= 65 ? "High risk" : "Normal roads", tone: "rust" },
-  ], [current.value]);
+  const actions: Action[] = useMemo(() => {
+    // When the C++ engine is connected its advisory states (with their clear-down delay) win;
+    // otherwise the same thresholds are applied to the browser's live-weather readings.
+    const resolve = (id: string, threshold: number, activeLabel: string, inactiveLabel: string) => {
+      const engine = deviceStates[id];
+      if (engine) return { active: engine.state === "active", state: sentenceCase(engine.statusLabel) };
+      const active = current.value >= threshold;
+      return { active, state: active ? activeLabel : inactiveLabel };
+    };
+    return [
+      { id: "umbrella", icon: Umbrella, title: "Carry an umbrella", detail: "Useful if you’re stepping out in the next hour.", ...resolve("umbrella", 15, "Recommended", "Not needed"), tone: "saffron" },
+      { id: "windows", icon: HomeIcon, title: "Close the windows", detail: "Keep home and balcony windows protected.", ...resolve("windows", 40, "Action required", "Safe to open"), tone: "blue" },
+      { id: "laundry", icon: Waves, title: "Bring laundry in", detail: "Outdoor clotheslines are exposed to rain.", ...resolve("laundry", 15, "Bring indoors", "Safe outdoors"), tone: "teal" },
+      { id: "driving", icon: Wind, title: "Drive with caution", detail: "Wet roads can reduce grip and visibility.", ...resolve("driving", 65, "High risk", "Normal roads"), tone: "rust" },
+    ];
+  }, [current.value, deviceStates]);
 
+  // In live-sync mode the engine follows the selected place's real precipitation.
+  // Only live observations are sent, so the engine never follows the built-in sample values.
+  useEffect(() => {
+    if (!hasLiveWeather) return;
+    sendEngineCommand({ type: "SET_BASELINE", baseline: precipitationToIntensity(selectedWeather.precipitation) });
+  }, [hasLiveWeather, selectedWeather.precipitation]);
+
+  // One timer per toast: a new message restarts the countdown instead of being cut short by the old one.
+  const toastTimerRef = useRef<number | undefined>(undefined);
   const notify = (message: string) => {
     setToast(message);
-    window.setTimeout(() => setToast(""), 3200);
+    window.clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = window.setTimeout(() => setToast(""), 3200);
   };
+  useEffect(() => () => window.clearTimeout(toastTimerRef.current), []);
 
-  const selectPlace = async (place: WeatherPlace, source: "manual" | "visitor" = "manual") => {
+  // Only the latest selection may update the panel; a slow reply for an earlier click is ignored.
+  const selectionRequestRef = useRef(0);
+  const selectPlace = async (place: WeatherPlace, source: "manual" | "visitor" | "startup" = "manual") => {
+    const requestId = ++selectionRequestRef.current;
     setSelectedPlace(place);
-    setSelectedWeather(place);
+    // Drop any earlier live fields so stale observations are never shown under a new place name.
+    setSelectedWeather({ ...place, observedAt: undefined, hourly: undefined, weatherCode: undefined });
     setIsWeatherLoading(true);
     try {
       const liveWeather = await fetchPlaceWeather(place);
+      if (requestId !== selectionRequestRef.current) return;
       setSelectedWeather(liveWeather);
+      setWeatherError(false);
       if (source === "visitor") setLocationStatus("located");
-      notify(`Weather updated for ${place.name}`);
+      if (source !== "startup") notify(`Live weather loaded for ${place.name}`);
     } catch {
+      if (requestId !== selectionRequestRef.current) return;
+      setWeatherError(true);
       if (source === "visitor") setLocationStatus("unavailable");
-      notify(`Showing the last known outlook for ${place.name}`);
+      notify(`Live weather is unavailable for ${place.name} right now`);
     } finally {
-      setIsWeatherLoading(false);
+      if (requestId === selectionRequestRef.current) setIsWeatherLoading(false);
     }
   };
+
+  // Keep the selected place's weather current without interrupting the user.
+  const selectedPlaceRef = useRef(selectedPlace);
+  selectedPlaceRef.current = selectedPlace;
+  useEffect(() => {
+    const refresh = async () => {
+      const place = selectedPlaceRef.current;
+      const requestId = selectionRequestRef.current;
+      try {
+        const liveWeather = await fetchPlaceWeather(place);
+        // Skip if the user picked another place while this was loading.
+        if (requestId === selectionRequestRef.current && place.id === selectedPlaceRef.current.id) {
+          setSelectedWeather(liveWeather);
+          setWeatherError(false);
+        }
+      } catch {
+        setWeatherError(true);
+        // Keep the last good observation; the next refresh will try again.
+      }
+    };
+    const timer = window.setInterval(() => void refresh(), WEATHER_REFRESH_MS);
+    return () => window.clearInterval(timer);
+  }, []);
 
   const searchPlace = async () => {
     const query = placeQuery.trim();
@@ -520,6 +751,8 @@ export default function Home() {
   useEffect(() => {
     if (locationRequestedRef.current) return;
     locationRequestedRef.current = true;
+    // Live weather for the default city straight away; the visitor's own location replaces it if allowed.
+    void selectPlace(WEATHER_PLACES[0], "startup");
     requestVisitorLocation();
     return () => {
       if (locationWatchRef.current !== null) {
@@ -531,19 +764,42 @@ export default function Home() {
 
   const switchMode = () => {
     const next = mode === "REAL_SYNC" ? "SIMULATION" : "REAL_SYNC";
-    setMode(next);
-    notify(next === "REAL_SYNC" ? "Live weather sync is active" : "Storm simulation is ready to run");
+    changeMode(next);
+    notify(next === "REAL_SYNC" ? "Following live weather again" : "Storm test started — a synthetic storm is running");
+  };
+
+  // Navigation scrolls to the matching part of the dashboard.
+  const scrollToSection = (sectionId: string, navLabel: string) => {
+    setActiveNav(navLabel);
+    setMobileNavOpen(false);
+    document.getElementById(sectionId)?.scrollIntoView({ behavior: "smooth", block: "start" });
+  };
+
+  const sensorConnected = current.source === "SENSOR" && connection === "connected";
+  const readingAgeSeconds = lastUpdateAt ? Math.round((clockTick - lastUpdateAt) / 1000) : null;
+  // System health from real signals: engine connection, reading freshness and the weather service.
+  const health = connection === "connected" && readingAgeSeconds !== null && readingAgeSeconds <= 10
+    ? weatherError ? { label: "Weather offline", detail: "Engine live, weather service unreachable", ok: false } : { label: "Healthy", detail: sensorConnected ? "Engine live · sensor connected" : "Engine live · weather synced", ok: true }
+    : connection === "reconnecting" || (connection === "connected" && readingAgeSeconds !== null && readingAgeSeconds > 10)
+      ? { label: "Reconnecting", detail: "Waiting for the next engine reading", ok: false }
+      : connection === "offline"
+        ? { label: "Engine offline", detail: engineState === "unavailable" ? "No C++ compiler found; browser fallback active" : "Server not reachable; browser fallback active", ok: false }
+        : { label: "Starting", detail: engineState === "compiling" ? "Compiling the C++ engine" : "Connecting to the engine", ok: false };
+  const sourceLabel = sensorConnected ? "Hardware rain sensor" : connection === "offline" ? "Browser fallback (live weather)" : mode === "SIMULATION" ? "Storm test (simulated)" : "Live weather";
+  const chartReadings = chartPeriod === "live" ? readings.slice(-LIVE_WINDOW) : downsample(readings, 240);
+  const unseenEvents = Math.max(0, events.length - seenEventCount);
+
+  const saveDisplayName = (value: string) => {
+    setDisplayName(value);
     try {
-      const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
-      const ws = new WebSocket(`${protocol}//${window.location.host}`);
-      ws.onopen = () => { ws.send(JSON.stringify({ type: "SET_MODE", mode: next })); ws.close(); };
+      window.localStorage.setItem(NAME_STORAGE_KEY, value);
     } catch {
-      // Demo mode still reflects the chosen mode locally.
+      // Storage unavailable; the name still applies for this visit.
     }
   };
 
   const exportData = () => {
-    const csv = ["Timestamp,Intensity (%),Level", ...readings.map((reading) => `${reading.time},${reading.value.toFixed(1)},${LEVEL_COPY[reading.level].label}`)].join("\n");
+    const csv = ["Timestamp (ISO),Local time,Intensity (%),Level,Source", ...readings.map((reading) => `${reading.timestamp},${reading.time},${reading.value.toFixed(1)},${LEVEL_COPY[reading.level].label},${reading.source}`)].join("\n");
     const blob = new Blob([csv], { type: "text/csv" });
     const url = URL.createObjectURL(blob);
     const anchor = document.createElement("a");
@@ -556,7 +812,7 @@ export default function Home() {
 
   return (
     <div className="app-shell">
-      <RainBackground intensity={228} speed={0.92} color="rgba(250, 250, 250, .84)" angle={10} dropSize={{ min: 1.2, max: 2.5 }} lightningEnabled lightningFrequency={5} thunderEnabled={false} className="rain-background-layer" />
+      <RainBackground intensity={228} speed={0.92} color="rgba(250, 250, 250, .84)" angle={10} dropSize={RAIN_DROP_SIZE} lightningEnabled lightningFrequency={5} thunderEnabled={false} className="rain-background-layer" />
       {showPreloader && <Preloader onComplete={handlePreloaderComplete} />}
       <aside className={`sidebar ${mobileNavOpen ? "is-open" : ""}`}>
         <div className="sidebar-top">
@@ -570,7 +826,7 @@ export default function Home() {
         <div className="sidebar-section-label">Workspace</div>
         <nav className="primary-nav" aria-label="Dashboard navigation">
           {navItems.map(({ label, icon: Icon }) => (
-            <button key={label} className={`nav-item ${activeNav === label ? "active" : ""}`} onClick={() => { setActiveNav(label); setMobileNavOpen(false); }}>
+            <button key={label} className={`nav-item ${activeNav === label ? "active" : ""}`} onClick={() => scrollToSection(NAV_TARGETS[label], label)}>
               <Icon size={17} strokeWidth={activeNav === label ? 2.2 : 1.8} /> <span>{label}</span>
               {label === "Live readings" && <span className="nav-live-dot" />}
             </button>
@@ -579,13 +835,13 @@ export default function Home() {
 
         <div className="sidebar-section-label">System</div>
         <nav className="secondary-nav" aria-label="System navigation">
-          <button className="nav-item" onClick={() => notify("Alert rules are already watching the current sensor") }><Bell size={17} /><span>Alert rules</span><span className="nav-count">4</span></button>
-          <button className="nav-item" onClick={() => notify("Settings panel is ready for the next connection") }><Settings2 size={17} /><span>Settings</span></button>
+          <button className="nav-item" onClick={() => scrollToSection("section-automation", "Automation")}><Bell size={17} /><span>Alert rules</span><span className="nav-count">{actions.filter((action) => action.active).length}/4</span></button>
+          <button className="nav-item" onClick={() => { setSettingsOpen(true); setMobileNavOpen(false); }}><Settings2 size={17} /><span>Settings</span></button>
         </nav>
 
         <div className="sidebar-status">
           <div className="radar-thumb"><img src={RADAR_URL} alt="Radar texture" /><span className="radar-scan" /></div>
-          <div><small>System health</small><strong><span className="health-dot" /> All systems normal</strong></div>
+          <div><small>System health</small><strong><span className={`health-dot ${health.ok ? "" : "is-warning"}`} /> {health.label}</strong></div>
         </div>
         <div className="sidebar-footer"><span>RD / 01</span><span>v1.0.0</span></div>
       </aside>
@@ -595,7 +851,7 @@ export default function Home() {
           <button className="icon-button mobile-menu" onClick={() => setMobileNavOpen(true)} aria-label="Open navigation"><Menu size={20} /></button>
           <div className="breadcrumb"><span>Workspace</span><ChevronDown size={14} /><strong>{activeNav}</strong></div>
           <div className="topbar-actions">
-            <div className="live-status"><span className={`live-pulse ${connection}`} /> <span>{connection === "connected" ? "Live connection" : "Demo stream"}</span></div>
+            <div className="live-status"><span className={`live-pulse ${connection}`} /> <span>{connection === "connected" ? (sensorConnected ? "C++ engine live · sensor" : "C++ engine live") : connection === "reconnecting" ? "Reconnecting…" : connection === "offline" ? "Engine offline" : "Connecting…"}</span></div>
             <button
               className={`voice-status-button ${voiceAlerts.isMuted ? "is-muted" : voiceAlerts.isSpeaking ? "is-speaking" : voiceAlerts.isSupported ? "is-ready" : "is-unsupported"}`}
               type="button"
@@ -612,29 +868,29 @@ export default function Home() {
               <span className="voice-status-label">Voice {voiceAlerts.isMuted ? "muted" : voiceAlerts.isSpeaking ? "speaking" : voiceAlerts.isSupported ? "on" : "unavailable"}</span>
               <span className="voice-status-dot" aria-hidden="true" />
             </button>
-            <button className="icon-button" aria-label="Notifications" onClick={() => notify("No new alerts — the system is quiet")}><Bell size={18} /></button>
-            <div className="avatar">AD</div>
+            <button className="icon-button notification-button" aria-label={`Notifications${unseenEvents ? `, ${unseenEvents} new` : ""}`} onClick={() => { setSeenEventCount(events.length); scrollToSection("section-history", "History"); }}><Bell size={18} />{unseenEvents > 0 && <span className="notification-badge">{unseenEvents > 9 ? "9+" : unseenEvents}</span>}</button>
+            <button type="button" className="avatar" onClick={() => setSettingsOpen(true)} aria-label="Open settings">{initialsOf(displayName)}</button>
           </div>
         </header>
 
         <div className="content-wrap">
-          <section className="page-intro">
-            <div><p className="eyebrow">Monday, 12 August 2026 <span className="eyebrow-line" /></p><h1>Good afternoon, <em className="script-accent">Daksh.</em></h1><p className="intro-copy">Rain is quiet right now. We’re watching the horizon for you.</p></div>
-            <div className="intro-controls"><button className={`mode-button ${mode === "SIMULATION" ? "simulation" : ""}`} onClick={switchMode}><Radio size={15} /> {mode === "REAL_SYNC" ? "Live weather sync" : "Storm simulation"}<span className="mode-switch-dot" /></button><button className="outline-button" onClick={exportData}><Download size={15} /> Export log</button></div>
+          <section className="page-intro" id="section-overview">
+            <div><p className="eyebrow">{todayLabel} <span className="eyebrow-line" /></p><h1>{greetingFor(now)}, <em className="script-accent">{displayName || "there"}.</em></h1><p className="intro-copy">{introCopy}</p></div>
+            <div className="intro-controls"><button className={`mode-button ${mode === "SIMULATION" ? "simulation" : ""}`} onClick={switchMode} title={mode === "REAL_SYNC" ? "Switch to the storm test" : "Return to live weather"}><Radio size={15} /> {mode === "REAL_SYNC" ? "Live weather" : "Storm test running"}<span className="mode-switch-dot" /></button><button className="outline-button" onClick={exportData}><Download size={15} /> Export log</button></div>
           </section>
 
           <section className="hero-grid">
             <article className="hero-card" style={{ backgroundImage: `linear-gradient(90deg, rgba(8, 10, 12, .96) 0%, rgba(8, 10, 12, .82) 48%, rgba(8, 10, 12, .3) 100%), url(${HERO_URL})` }}>
-              <div className="hero-copy"><div className="hero-kicker"><span className="kicker-marker" /> CURRENT CONDITIONS</div><div className="hero-status-row"><div><h2>{selectedLevel.label}</h2><p>{selectedWeather.temperature}° · {selectedLevel.note}</p></div><div className={`condition-pill ${getToneClass(selectedLevel.tone)}`}><CloudDrizzle size={15} /> {selectedWeather.rainChance < 18 ? "Calm" : "Active"}</div></div><div className="hero-bottom"><div className="hero-location"><MapPin size={14} /><span>{selectedWeather.name}, {selectedWeather.country}</span><span className="location-divider" /> <span>{locationWeather}</span></div><div className="last-updated">Updated {current.time}</div></div></div>
+              <div className="hero-copy"><div className="hero-kicker"><span className="kicker-marker" /> CURRENT CONDITIONS</div><div className="hero-status-row"><div><h2>{hasLiveWeather ? selectedLevel.label : "Checking the sky…"}</h2><p>{hasLiveWeather ? `${selectedWeather.temperature}° · ${selectedLevel.note}` : "Loading live conditions"}</p></div><div className={`condition-pill ${getToneClass(selectedLevel.tone)}`}><CloudDrizzle size={15} /> {!hasLiveWeather ? "Loading" : selectedLevelKey === "NO_RAIN" ? "Dry" : `${selectedWeather.precipitation.toFixed(1)} mm/h`}</div></div><div className="hero-bottom"><div className="hero-location"><MapPin size={14} /><span>{selectedWeather.name}, {selectedWeather.country}</span><span className="location-divider" /> <span>{hasLiveWeather ? locationWeather : "—"}</span></div><div className="last-updated">{hasLiveWeather ? `Observed ${localClock(selectedWeather.observedAt)} local time` : "Waiting for Open-Meteo"}</div></div></div>
             </article>
-            <article className="intensity-card"><div className="panel-heading"><div><p className="eyebrow">Sensor signal</p><h3>Rain intensity</h3></div><span className="status-tag">5 MIN AVG</span></div><MiniGauge value={current.value} /><div className="intensity-footer"><span className="trend-label"><span className={`trend-icon ${trend >= 0 ? "up" : "down"}`}>{trend >= 0 ? <ArrowUpRight size={14} /> : <ArrowDownRight size={14} />}</span>{trend >= 0 ? "Building" : "Clearing"}</span><span className="muted-text">vs. previous reading</span></div></article>
+            <article className="intensity-card"><div className="panel-heading"><div><p className="eyebrow">Sensor signal</p><h3>Rain intensity</h3></div><span className="status-tag">5-READING AVG</span></div><MiniGauge value={current.value} /><div className="intensity-footer"><span className="trend-label"><span className={`trend-icon ${trend >= 0 ? "up" : "down"}`}>{trend >= 0 ? <ArrowUpRight size={14} /> : <ArrowDownRight size={14} />}</span>{trend >= 0 ? "Building" : "Clearing"}</span><span className="muted-text">{sourceLabel} · vs 9 s ago</span></div></article>
           </section>
 
           <section className="metrics-grid" aria-label="Today summary">
-            <article className="metric-card"><div className="metric-icon teal"><Gauge size={17} /></div><div><span>Peak intensity</span><strong>{peak.toFixed(1)}<small>%</small></strong></div><span className="metric-foot">Today</span></article>
+            <article className="metric-card"><div className="metric-icon teal"><Gauge size={17} /></div><div><span>Peak intensity</span><strong>{peak.toFixed(1)}<small>%</small></strong></div><span className="metric-foot">Last {historyMinutes} min</span></article>
             <article className="metric-card"><div className="metric-icon saffron"><Zap size={17} /></div><div><span>Auto events</span><strong>{actions.filter((action) => action.active).length}<small> active</small></strong></div><span className="metric-foot">Of 4 rules</span></article>
-            <article className="metric-card"><div className="metric-icon blue"><Activity size={17} /></div><div><span>Average reading</span><strong>{average.toFixed(1)}<small>%</small></strong></div><span className="metric-foot">Last hour</span></article>
-            <article className="metric-card"><div className="metric-icon rust"><ShieldCheck size={17} /></div><div><span>System health</span><strong className="health-value">Healthy</strong></div><span className="metric-foot"><span className="health-dot" /> Online</span></article>
+            <article className="metric-card"><div className="metric-icon blue"><Activity size={17} /></div><div><span>Average reading</span><strong>{average.toFixed(1)}<small>%</small></strong></div><span className="metric-foot">Last {historyMinutes} min</span></article>
+            <article className="metric-card"><div className="metric-icon rust"><ShieldCheck size={17} /></div><div><span>System health</span><strong className="health-value">{health.label}</strong></div><span className="metric-foot" title={health.detail}><span className={`health-dot ${health.ok ? "" : "is-warning"}`} /> {readingAgeSeconds === null ? "No reading yet" : `Last reading ${readingAgeSeconds} s ago`}</span></article>
           </section>
 
           <section className="location-grid">
@@ -648,29 +904,43 @@ export default function Home() {
               {selectedWeather.locationDetail && <div className="location-detail"><MapPin size={12} /><span>{selectedWeather.locationDetail}</span><small>{selectedWeather.locationDetailSource === "google" ? "Google Maps precision" : selectedWeather.locationDetailSource === "openstreetmap" ? "OpenStreetMap detail" : selectedWeather.locationDetailType === "society" ? "Mapped society / building" : selectedWeather.locationDetailType === "neighborhood" ? "Mapped neighbourhood" : selectedWeather.locationDetailType === "street" ? "Mapped street" : "Mapped postcode"}</small></div>}
               <div className={`location-source ${locationStatus}`} aria-live="polite"><span className="location-source-dot" />{locationStatus === "requesting" ? "Locating your precise area…" : locationStatus === "located" ? liveLocationEnabled ? "Live location tracking active" : "Using your current location" : locationStatus === "denied" ? "Location permission unavailable" : locationStatus === "unavailable" ? "Could not detect your location" : "Select a city or click the globe"}{(locationStatus === "denied" || locationStatus === "unavailable") && <button type="button" onClick={() => requestVisitorLocation(true)}>Use precise location</button>}{locationStatus === "located" && <button type="button" onClick={() => requestVisitorLocation(true)}>Refresh area</button>}</div>
               <form className="location-search-form" onSubmit={(event) => { event.preventDefault(); void searchPlace(); }}><Search size={15} /><input value={placeQuery} onChange={(event) => setPlaceQuery(event.target.value)} placeholder="Search any city or country" aria-label="Search any city or country" /><button type="submit" aria-label="Search location"><ArrowUpRight size={15} /></button></form>
-              <div className="selected-weather-main"><div><span className="selected-temperature">{isWeatherLoading ? "—" : `${selectedWeather.temperature}°`}</span><strong>{selectedWeather.summary}</strong></div><span className="selected-weather-emoji" aria-hidden="true">{selectedWeather.emoji}</span></div>
-              <div className="selected-weather-stats"><div><span>Humidity</span><strong>{isWeatherLoading ? "—" : `${selectedWeather.humidity}%`}</strong></div><div><span>Wind</span><strong>{isWeatherLoading ? "—" : `${selectedWeather.wind} km/h`}</strong></div><div><span>Rain chance</span><strong>{isWeatherLoading ? "—" : `${selectedWeather.rainChance}%`}</strong></div></div>
+              <div className="selected-weather-main"><div><span className="selected-temperature">{hasLiveWeather ? `${selectedWeather.temperature}°` : "—"}</span><strong>{hasLiveWeather ? selectedWeather.summary : isWeatherLoading ? "Loading live weather…" : "Live weather unavailable"}</strong></div><span className="selected-weather-emoji" aria-hidden="true">{hasLiveWeather ? selectedWeather.emoji : "🌡️"}</span></div>
+              <div className="selected-weather-stats"><div><span>Humidity</span><strong>{hasLiveWeather ? `${selectedWeather.humidity}%` : "—"}</strong></div><div><span>Wind</span><strong>{hasLiveWeather ? `${selectedWeather.wind} km/h` : "—"}</strong></div><div><span>Rain now</span><strong>{hasLiveWeather ? `${selectedWeather.precipitation.toFixed(1)} mm/h` : "—"}</strong></div></div>
+              <div className="location-country">{hasLiveWeather ? `Rain chance this hour ${selectedWeather.rainChance}% · observed ${localClock(selectedWeather.observedAt)} local · Open-Meteo` : "Source: Open-Meteo (refreshes every 10 minutes)"}</div>
               <div className="city-rail" aria-label="Featured cities">{WEATHER_PLACES.slice(0, 6).map((place) => <button key={place.id} type="button" className={place.id === selectedPlace.id ? "active" : ""} onClick={() => void selectPlace(place)}>{place.name}</button>)}</div>
             </article>
           </section>
 
           <section className="data-grid">
-            <article className="panel chart-panel"><div className="panel-heading panel-heading-large"><div><p className="eyebrow">Live telemetry</p><h3>Intensity over time</h3></div><div className="chart-controls"><button className="period-button active">1 hour</button><button className="period-button" onClick={() => notify("Longer history is available from the History view")}>24 hours</button><button className="icon-button" onClick={() => notify("Chart view is already optimized for the current screen")}><MoreHorizontal size={18} /></button></div></div><Chart readings={readings} /><div className="chart-legend"><span><i className="legend-line" /> Smoothed sensor signal</span><span><i className="legend-dot" /> Latest {current.value.toFixed(1)}%</span><span className="chart-source">Source: local rain sensor</span></div></article>
+            <article className="panel chart-panel" id="section-live"><div className="panel-heading panel-heading-large"><div><p className="eyebrow">Live telemetry</p><h3>Intensity over time</h3></div><div className="chart-controls"><button className={`period-button ${chartPeriod === "live" ? "active" : ""}`} onClick={() => setChartPeriod("live")}>Last 72 s</button><button className={`period-button ${chartPeriod === "hour" ? "active" : ""}`} onClick={() => setChartPeriod("hour")}>Last hour</button></div></div><Chart readings={chartReadings} /><div className="chart-legend"><span><i className="legend-line" /> Smoothed sensor signal</span><span><i className="legend-dot" /> Latest {current.value.toFixed(1)}%</span><span className="chart-source">Source: {sourceLabel}{chartPeriod === "hour" ? ` · ${readings.length} readings` : ""}</span></div></article>
 
-            <article className="panel outlook-panel"><div className="panel-heading"><div><p className="eyebrow">Local outlook</p><h3>Next few hours</h3></div><button className="icon-button" onClick={() => void selectPlace(selectedPlace)} aria-label="Refresh outlook"><CloudRain size={18} /></button></div><div className="outlook-location"><MapPin size={14} /> {selectedWeather.name}, {selectedWeather.country}<span className="outlook-time">{selectedWeather.timezone.replace(/_/g, " ")}</span></div><div className="outlook-main"><div><span className="outlook-temp">{selectedWeather.temperature}°</span><span className="outlook-weather">{selectedWeather.summary}</span></div><span className="outlook-weather-emoji" aria-hidden="true">{selectedWeather.emoji}</span></div><div className="outlook-ruler"><span>Now</span><div className="ruler-line"><i style={{ left: "15%" }} /><i style={{ left: "45%" }} /><i style={{ left: "76%" }} /></div><span>15:00</span></div><div className="outlook-meta"><div><span>Humidity</span><strong>{selectedWeather.humidity}%</strong></div><div><span>Wind</span><strong>{selectedWeather.wind} km/h</strong></div><div><span>Rain chance</span><strong>{selectedWeather.rainChance}%</strong></div></div></article>
+            <article className="panel outlook-panel"><div className="panel-heading"><div><p className="eyebrow">Local outlook</p><h3>Next few hours</h3></div><button className="icon-button" onClick={() => void selectPlace(selectedPlace)} aria-label="Refresh outlook"><CloudRain size={18} /></button></div><div className="outlook-location"><MapPin size={14} /> {selectedWeather.name}, {selectedWeather.country}<span className="outlook-time">{selectedWeather.timezone.replace(/_/g, " ")}</span></div><div className="outlook-main"><div><span className="outlook-temp">{hasLiveWeather ? `${selectedWeather.temperature}°` : "—"}</span><span className="outlook-weather">{hasLiveWeather ? nextThreeHours.title : "Loading forecast…"}</span></div><span className="outlook-weather-emoji" aria-hidden="true">{hasLiveWeather ? selectedWeather.emoji : "🌡️"}</span></div><div className="outlook-meta">{(selectedWeather.hourly?.slice(1, 4) ?? []).map((hour) => <div key={hour.time}><span>{hourLabel(hour.time)}</span><strong>{hour.probability}% · {hour.precipitation.toFixed(1)} mm</strong></div>)}{!selectedWeather.hourly && <div><span>Next hours</span><strong>—</strong></div>}</div><div className="outlook-meta"><div><span>Humidity</span><strong>{hasLiveWeather ? `${selectedWeather.humidity}%` : "—"}</strong></div><div><span>Wind</span><strong>{hasLiveWeather ? `${selectedWeather.wind} km/h` : "—"}</strong></div><div><span>Rain chance</span><strong>{hasLiveWeather ? `${selectedWeather.rainChance}%` : "—"}</strong></div></div></article>
           </section>
 
           <section className="lower-grid">
-            <article className="panel actions-panel"><div className="panel-heading"><div><p className="eyebrow">Smart automations</p><h3>Useful next actions</h3></div><button className="text-button" onClick={() => { setActiveNav("Automation"); notify("Automation rules are now in focus"); }}>View rules <ArrowUpRight size={14} /></button></div><div className="actions-list">{actions.map(({ id, icon: Icon, title, detail, active, state, tone }) => <div key={id} className={`action-row ${active ? "is-active" : ""}`}><div className={`action-icon ${getToneClass(tone)}`}><Icon size={17} /></div><div className="action-copy"><strong>{title}</strong><span>{detail}</span></div><div className={`action-state ${active ? getToneClass(tone) : "quiet"}`}><span className="state-dot" />{state}</div></div>)}</div></article>
+            <article className="panel actions-panel" id="section-automation"><div className="panel-heading"><div><p className="eyebrow">Smart automations</p><h3>Useful next actions</h3></div><span className="status-tag">{actions.filter((action) => action.active).length} OF 4 ACTIVE</span></div><div className="actions-list">{actions.map(({ id, icon: Icon, title, detail, active, state, tone }) => <div key={id} className={`action-row ${active ? "is-active" : ""}`}><div className={`action-icon ${getToneClass(tone)}`}><Icon size={17} /></div><div className="action-copy"><strong>{title}</strong><span>{detail} {RULE_TEXT[id]}</span></div><div className={`action-state ${active ? getToneClass(tone) : "quiet"}`}><span className="state-dot" />{state}</div></div>)}</div></article>
 
-            <article className="panel log-panel"><div className="panel-heading"><div><p className="eyebrow">Activity</p><h3>Recent events</h3></div><button className="icon-button" onClick={() => notify("Event log is up to date")} aria-label="More event options"><MoreHorizontal size={18} /></button></div><div className="event-list"><div className="event-row"><div className="event-mark teal"><CloudDrizzle size={14} /></div><div><strong>Reading returned to calm</strong><span>Sensor signal below light rain threshold</span></div><time>11:09</time></div><div className="event-row"><div className="event-mark saffron"><Umbrella size={14} /></div><div><strong>Umbrella advisory enabled</strong><span>Light rain detected in the last reading</span></div><time>10:57</time></div><div className="event-row"><div className="event-mark blue"><Radio size={14} /></div><div><strong>Live sync connected</strong><span>Weather baseline updated for {location}</span></div><time>10:42</time></div></div><button className="log-footer" onClick={() => { setActiveNav("History"); notify("Full activity history is now in focus"); }}>View full activity <ArrowUpRight size={14} /></button></article>
+            <article className="panel log-panel" id="section-history"><div className="panel-heading"><div><p className="eyebrow">Activity</p><h3>Recent events</h3></div><span className="status-tag">{events.length} LOGGED</span></div><div className="event-list">{events.slice(0, showAllEvents ? EVENT_LOG_LIMIT : 4).map((event) => { const EventIcon = EVENT_ICONS[event.deviceId] ?? Radio; return <div key={event.id} className="event-row"><div className={`event-mark ${event.type === "action" ? "saffron" : "teal"}`}><EventIcon size={14} /></div><div><strong>{event.deviceName} {event.type === "action" ? "turned on" : "cleared"}</strong><span>{event.message}</span></div><time>{formatTime(new Date(event.timestamp))}</time></div>; })}{!events.length && <div className="event-row"><div className="event-mark blue"><Radio size={14} /></div><div><strong>{connection === "connected" ? "No advisory changes yet" : "Waiting for the C++ engine"}</strong><span>{connection === "connected" ? `Watching ${selectedWeather.name}; every advisory change is logged here` : "Advisory events are logged once the engine is live"}</span></div><time>{current.time}</time></div>}</div>{events.length > 4 && <button className="log-footer" onClick={() => setShowAllEvents((value) => !value)}>{showAllEvents ? "Show recent only" : `View all ${events.length} events`} <ArrowUpRight size={14} /></button>}</article>
           </section>
 
-          <section className="forecast-strip"><div className="forecast-intro"><p className="eyebrow">Forecast ribbon</p><h3>Plan around the weather</h3><p>Small details that make the next decision easier.</p></div><div className="forecast-card"><img src={DRIZZLE_URL} alt="A quiet balcony in drizzle" /><div><span>12:00–14:00</span><strong>Light drizzle</strong><small>Carry an umbrella</small></div><CloudDrizzle size={20} /></div><div className="forecast-card"><img src={CLEAR_URL} alt="Sun breaking through after rain" /><div><span>15:00–17:00</span><strong>Clearing skies</strong><small>Good time for a walk</small></div><SunMedium size={20} /></div><button className="forecast-more" onClick={() => notify("Detailed forecast view is coming next")}><span>See details</span><ArrowUpRight size={17} /></button></section>
+          <section className="forecast-strip"><div className="forecast-intro"><p className="eyebrow">Forecast ribbon</p><h3>Plan around the weather</h3><p>Small details that make the next decision easier.</p></div>{[{ key: "next", hours: selectedWeather.hourly?.slice(1, 4), outlook: nextThreeHours }, { key: "later", hours: selectedWeather.hourly?.slice(4, 7), outlook: laterHours }].map(({ key, hours, outlook }) => <div key={key} className="forecast-card"><img src={outlook.wet ? DRIZZLE_URL : CLEAR_URL} alt={outlook.wet ? "A balcony in the rain" : "Sun breaking through clouds"} /><div><span>{hours?.length ? `${hourLabel(hours[0].time)}–${hourLabel(hours[hours.length - 1].time)}` : "Loading"}</span><strong>{outlook.title}</strong><small>{hours?.length ? `${outlook.advice} · up to ${outlook.peakChance}%` : outlook.advice}</small></div>{outlook.wet ? <CloudDrizzle size={20} /> : <SunMedium size={20} />}</div>)}<button className="forecast-more" onClick={() => setShowForecastDetails((value) => !value)} aria-expanded={showForecastDetails}><span>{showForecastDetails ? "Hide details" : "12-hour table"}</span><ArrowUpRight size={17} /></button></section>
+          {showForecastDetails && <section className="panel forecast-table-panel" aria-label="12-hour forecast"><div className="panel-heading"><div><p className="eyebrow">Hourly forecast · {selectedWeather.name}</p><h3>Next 12 hours</h3></div><span className="status-tag">OPEN-METEO</span></div>{selectedWeather.hourly?.length ? <table className="forecast-table"><thead><tr><th>Hour</th><th>Conditions</th><th>Rain chance</th><th>Rain</th></tr></thead><tbody>{selectedWeather.hourly.map((hour) => <tr key={hour.time}><td>{hourLabel(hour.time)}</td><td>{weatherCodeToSummary(hour.code)}</td><td>{hour.probability}%</td><td>{hour.precipitation.toFixed(1)} mm</td></tr>)}</tbody></table> : <p className="muted-text">The hourly forecast appears once live weather has loaded.</p>}</section>}
 
-          <footer className="page-footer"><span>RainDetector / Calm weather intelligence for everyday decisions.</span><div><span className={`voice-footer-status ${voiceAlerts.isMuted ? "is-muted" : voiceAlerts.isSupported ? "is-active" : "is-unsupported"}`}><span className="voice-status-dot" />{voiceAlerts.isMuted ? "Voice alerts muted" : voiceAlerts.isSupported ? voiceAlerts.isArmed ? "Voice alerts armed" : "Voice alerts ready after first interaction" : "Voice alerts unavailable"}</span>{voiceAlerts.lastSpokenAlert && <span className="voice-last-alert" title={voiceAlerts.lastSpokenAlert}>Last spoken: {voiceAlerts.lastSpokenAlert}</span>}<span className="footer-divider" /><span>Data refreshes every 3 seconds</span></div></footer>
+          <footer className="page-footer"><span>RainDetector / Calm weather intelligence for everyday decisions.</span><div><span className={`voice-footer-status ${voiceAlerts.isMuted ? "is-muted" : voiceAlerts.isSupported ? "is-active" : "is-unsupported"}`}><span className="voice-status-dot" />{voiceAlerts.isMuted ? "Voice alerts muted" : voiceAlerts.isSupported ? voiceAlerts.isArmed ? "Voice alerts armed" : "Voice alerts ready after first interaction" : "Voice alerts unavailable"}</span>{voiceAlerts.lastSpokenAlert && <span className="voice-last-alert" title={voiceAlerts.lastSpokenAlert}>Last spoken: {voiceAlerts.lastSpokenAlert}</span>}<span className="footer-divider" /><span>Sensor every 3 s · weather every 10 min</span></div></footer>
         </div>
       </main>
+      {settingsOpen && (
+        <div className="settings-backdrop" role="presentation" onClick={() => setSettingsOpen(false)}>
+          <div className="settings-dialog" role="dialog" aria-modal="true" aria-label="Settings" onClick={(event) => event.stopPropagation()}>
+            <div className="panel-heading"><div><p className="eyebrow">Settings</p><h3>Your dashboard</h3></div><button className="icon-button" onClick={() => setSettingsOpen(false)} aria-label="Close settings"><X size={18} /></button></div>
+            <label className="settings-field"><span>Your name (used in the greeting)</span><input value={displayName} onChange={(event) => saveDisplayName(event.target.value)} maxLength={24} /></label>
+            <div className="settings-field"><span>Voice alerts</span><button type="button" className="outline-button" onClick={() => voiceAlerts.isSupported && voiceAlerts.toggleMuted()} disabled={!voiceAlerts.isSupported}>{!voiceAlerts.isSupported ? "Not supported in this browser" : voiceAlerts.isMuted ? "Turn on" : "Turn off"}</button></div>
+            <div className="settings-field"><span>Reading source</span><strong>{sourceLabel}</strong></div>
+            <div className="settings-field"><span>Hardware sensor</span><small>Send readings to <code>POST /api/sensor</code> with <code>{"{ \"value\": 0-100 }"}</code> or <code>{"{ \"wetness\": 0-1023 }"}</code>. See <code>hardware/README.md</code>.</small></div>
+            <div className="settings-field"><span>System</span><small>{health.detail}</small></div>
+          </div>
+        </div>
+      )}
       {toast && <Toast message={toast} onClose={() => setToast("")} />}
     </div>
   );
