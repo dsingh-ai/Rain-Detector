@@ -6,7 +6,8 @@ driving). A React dashboard shows it live, with a one-hour chart, an event log, 
 hourly forecast and spoken alerts.
 
 Built as the Data Structure (E0054A / E0054B) mini project, School of Engineering, Ajeenkya D Y Patil
-University, Pune. Team: Daksh Singh, Khushboo Nandanwar, Nahushraj Amol Tayde, Mayank Jeetendra Saini.
+University, Pune. Team: Daksh Singh, Khushboo Nandanwar, Nahushraj Amol Tayde, Mayank Jeetendra Saini,
+Aryan Pawan Saroj.
 Guide: Prof. Dinesh Bhadane.
 
 ## Where readings come from
